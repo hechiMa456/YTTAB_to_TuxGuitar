@@ -13,7 +13,7 @@ from video_to_tg.tg_io import write_tg
 
 app = typer.Typer(
     name="video-to-tg",
-    help="Convert YouTube/local guitar TAB videos into TuxGuitar 2.0 (.tg) via local GuitarOCR (Vulkan/DirectML).",
+    help="Convert YouTube/local guitar TAB videos into TuxGuitar 2.0 (.tg) via local GuitarOCR (CUDA/Vulkan/DirectML).",
     add_completion=False,
 )
 console = Console()
@@ -89,7 +89,7 @@ def main(
     parallel: int = typer.Option(
         2,
         "--parallel",
-        help="Concurrent inference slots for llama-server (1-4; default 2 pinned to discrete Vulkan GPU).",
+        help="Concurrent inference slots for llama-server (1-8; default 2; auto-selects CUDA on NVIDIA or Vulkan on AMD).",
     ),
     include_chords: bool = typer.Option(
         False,
