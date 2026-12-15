@@ -302,11 +302,11 @@ _IGPU_HINT_RE = re.compile(
 )
 
 
-def _select_best_vulkan_device(llama_server: Path) -> tuple[str | None, str]:
-    """Probe ``llama-server --list-devices`` and pin to the discrete Vulkan GPU (e.g. Vulkan0 RX 7600).
+def _select_best_gpu_device(llama_server: Path) -> tuple[str | None, str]:
+    """Probe ``llama-server --list-devices`` and pin to the best discrete GPU (CUDA0 or Vulkan0).
 
-    Avoids llama.cpp splitting layers across an integrated GPU (e.g. ``Vulkan1: AMD Radeon(TM) Graphics``)
-    which causes severe throughput loss on hybrid CPU+dGPU Windows machines.
+    Prefers NVIDIA CUDA devices when available, otherwise picks the first discrete Vulkan GPU
+    (avoiding integrated GPUs like ``AMD Radeon(TM) Graphics`` on hybrid Windows machines).
     """
     creation_flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
     try:
@@ -318,19 +318,24 @@ def _select_best_vulkan_device(llama_server: Path) -> tuple[str | None, str]:
             creationflags=creation_flags,
         )
     except Exception:
-        return None, "Vulkan GPU"
+        return None, "GPU"
 
     output = (res.stdout or "") + "\n" + (res.stderr or "")
     devices: list[tuple[str, str]] = []
     for line in output.splitlines():
-        m = re.match(r"^\s*(Vulkan\d+)\s*:\s*(.+?)\s*$", line)
+        m = re.match(r"^\s*((?:CUDA|Vulkan)\d+)\s*:\s*(.+?)\s*$", line)
         if m:
             devices.append((m.group(1), m.group(2)))
 
     if not devices:
-        return None, "Vulkan GPU"
+        return None, "GPU"
 
-    # Prefer the first discrete GPU (not matching integrated GPU hints)
+    # Prefer CUDA discrete GPUs first, then discrete non-iGPU Vulkan GPUs
+    for dev_id, desc in devices:
+        if dev_id.startswith("CUDA") and not _IGPU_HINT_RE.search(desc):
+            short_name = desc.split("(")[0].strip()
+            return dev_id, f"{dev_id} ({short_name})"
+
     for dev_id, desc in devices:
         if not _IGPU_HINT_RE.search(desc):
             short_name = desc.split("(")[0].strip()
@@ -339,6 +344,9 @@ def _select_best_vulkan_device(llama_server: Path) -> tuple[str | None, str]:
     dev_id, desc = devices[0]
     short_name = desc.split("(")[0].strip()
     return dev_id, f"{dev_id} ({short_name})"
+
+
+_select_best_vulkan_device = _select_best_gpu_device
 
 
 class ScoreOcrEngine:
@@ -354,7 +362,7 @@ class ScoreOcrEngine:
         vulkan_device: str | None = None,
     ) -> None:
         self.assets = assets
-        self.parallel = max(1, min(4, parallel))
+        self.parallel = max(1, min(8, parallel))
         self.context_per_slot = context_per_slot
         self.startup_timeout_sec = startup_timeout_sec
         self.request_timeout_sec = request_timeout_sec
@@ -443,13 +451,13 @@ class ScoreOcrEngine:
         if self._proc is not None and self._proc.poll() is None:
             return
 
-        # Try discrete Vulkan GPU (e.g. Vulkan0 AMD RX 7600) first, fall back cleanly to CPU (-ngl 0)
+        # Try discrete GPU (CUDA0 on NVIDIA or Vulkan0 on AMD RX 7600) first, fall back cleanly to CPU (-ngl 0)
         attempts: list[tuple[bool, str | None, str]] = []
-        if self.assets.vulkan_enabled:
+        if self.assets.vulkan_enabled or self.assets.backend in ("cuda", "vulkan"):
             if self.vulkan_device:
                 attempts.append((True, self.vulkan_device, self.vulkan_device))
             else:
-                dev_id, dev_label = _select_best_vulkan_device(self.assets.llama_server)
+                dev_id, dev_label = _select_best_gpu_device(self.assets.llama_server)
                 attempts.append((True, dev_id, dev_label))
         attempts.append((False, None, "CPU"))
 
