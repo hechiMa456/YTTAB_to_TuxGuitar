@@ -567,7 +567,19 @@ def assemble_observations_to_score(
             bool(n.effects.bend) for b in beats for n in b.notes
         )
 
+        # Pre-map beat indices to visual stem X ratios when exact 1:1 alignment exists
+        tie_stem_x_for_bi: dict[int, float] = {}
+        if item.visual_glyphs is not None and item.visual_glyphs.stem_x_ratios:
+            _t_sxs = item.visual_glyphs.stem_x_ratios
+            _t_nrb = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+            if len(_t_sxs) == len(_t_nrb):
+                tie_stem_x_for_bi = {bi: _t_sxs[k] for k, bi in enumerate(_t_nrb)}
+            elif len(_t_sxs) == len(beats):
+                tie_stem_x_for_bi = {bi: _t_sxs[bi] for bi in range(len(beats))}
+
         def _beat_x_est(ev_i: int) -> float:
+            if ev_i in tie_stem_x_for_bi:
+                return tie_stem_x_for_bi[ev_i]
             if 0 <= ev_i < len(beats) and beats[ev_i].start_tick_in_measure is not None:
                 return float(beats[ev_i].start_tick_in_measure) / float(meas_ticks_for_x)
             return (ev_i + 0.5) / max(1, len(beats))
@@ -913,6 +925,7 @@ def assemble_observations_to_score(
                         )
                     )
                 }
+                recovered_strings: set[int] = set()
                 for key in unres_keys:
                     n_obj = note_lookup[key]
                     if n_obj.string in prev_valid_by_str:
@@ -923,6 +936,31 @@ def assemble_observations_to_score(
                         n_obj.effects.ghost_note = False
                         n_obj.effects.hammer = False
                         null_fret_notes.discard(key)
+                        recovered_strings.add(n_obj.string)
+                # Full-chord completion for pure hidden-fret beats recovered via visual tie arc
+                # (e.g. Bar 43 b3->b4 where VLM omitted S2 from e4's null-fret chord)
+                if (
+                    ev_i not in printed_int_evs
+                    and ev_i not in explicit_dead_evs
+                    and len(recovered_strings) >= 2
+                    and len(prev_valid_by_str) > len(recovered_strings)
+                ):
+                    cur_strs = {n.string for n in cur_b.notes if n.tied}
+                    added_arc_str = False
+                    for s_p, src_p in sorted(prev_valid_by_str.items()):
+                        if s_p not in cur_strs and not src_p.effects.dead_note:
+                            cur_b.notes.append(
+                                NoteIR(
+                                    string=src_p.string,
+                                    fret=src_p.fret,
+                                    tied=True,
+                                    effects=NoteEffectIR(),
+                                    confidence=0.90,
+                                )
+                            )
+                            added_arc_str = True
+                    if added_arc_str:
+                        cur_b.notes.sort(key=lambda n: n.string)
 
         # Handle unresolved null-fret notes WITHOUT inventing phantom ties:
         # - Only explicit tie relations above set tied=True.
@@ -1403,6 +1441,32 @@ def assemble_observations_to_score(
                     tuple((n.string, n.fret, n.effects.dead_note) for n in b.notes),
                 )
 
+            if cur_precise < m_len_precise and len(ocr_stemmed_bis) == n_vis_stems:
+                # Half-note stem duration recovery: when the measure is short by exactly a quarter
+                # note (e.g. Bar 139: q + h + e + e misread as q + q + e + e) and OpenCV confirms
+                # a short half-note stem sitting strictly below string 6 on a quarter-note beat,
+                # upgrade that beat from /4 to /2!
+                half_xs = item.visual_glyphs.half_note_stem_x_ratios
+                if half_xs:
+                    sxs_h = item.visual_glyphs.stem_x_ratios
+                    q_precise = WHOLE_PRECISE_DURATION // 4
+                    gap_h = m_len_precise - cur_precise
+                    if gap_h > 0 and gap_h % q_precise == 0:
+                        h_tol = min(0.04, 0.40 / max(2, len(sxs_h)))
+                        for stem_k, bi in enumerate(ocr_stemmed_bis):
+                            if gap_h < q_precise:
+                                break
+                            b_h = beats[bi]
+                            if (
+                                b_h.duration.value == 4
+                                and not b_h.duration.dotted
+                                and not b_h.duration.double_dotted
+                                and b_h.duration.tuplet_enters == 1
+                                and any(abs(sxs_h[stem_k] - hx) <= h_tol for hx in half_xs)
+                            ):
+                                b_h.duration.value = 2
+                                gap_h -= q_precise
+                                cur_precise += q_precise
             if cur_precise > m_len_precise and len(ocr_stemmed_bis) == n_vis_stems:
                 # 3:2 triplet recovery: when exact stem count matches OCR beat count (no extra beat)
                 # and converting a contiguous 3-beat equal-duration group into 3:2 triplets fits
@@ -1564,6 +1628,14 @@ def assemble_observations_to_score(
                                 f"Auto-corrected missing OCR beat using visual stem/rest timeline "
                                 f"({len(ocr_stemmed_bis)} -> {n_vis_stems})."
                             )
+
+        # Beat-level staccato propagation: GuitarOCR often attaches 'stacc' only to the top
+        # note of a chord; propagate staccato to every non-tied, non-dead note in that beat.
+        for b in beats:
+            if not b.is_rest and len(b.notes) >= 2 and any(n.effects.staccato for n in b.notes):
+                for n in b.notes:
+                    if not n.tied and not n.effects.dead_note:
+                        n.effects.staccato = True
 
         # Record any outgoing tie and last-beat note state for the next measure
         if beats and not beats[-1].is_rest and beats[-1].notes:

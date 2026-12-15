@@ -1659,3 +1659,155 @@ def test_multi_bend_triplet_cross_bar_bend_and_overflow_chord_ties() -> None:
     assert [(n.string, n.fret) for n in m4[0].notes] == [(1, 4), (2, 4), (3, 5), (4, 6), (5, 6), (6, 4)]
     m5 = score.tracks[0].measures[4].beats
     assert all(n.tied for n in m5[0].notes) and len(m5[0].notes) == 6
+
+
+
+def test_staccato_chord_propagation_visual_arc_completion_and_half_note_stem_recovery() -> None:
+    """Verify beat-level staccato expansion, visual-arc full-chord tie completion, and half-note stem recovery."""
+    import numpy as np
+    from video_to_tg.ocr.bend_detector import _classify_bend_amount_label
+    from video_to_tg.ocr.symbol_helpers import DetectedVisualTies, StringGlyphSummary
+
+    # 1. Staccato on top note of a chord propagates to all non-tied, non-dead notes in that beat
+    obs_stacc = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 4, "effects": ["stacc"]},
+                            {"string": 2, "fret": 4},
+                            {"string": 3, "fret": 4},
+                            {"string": 4, "fret": "x"},
+                        ],
+                    },
+                    {"start": 960, "duration": "h.", "status": "rest", "notes": []},
+                ],
+            }
+        ],
+        "relations": [],
+    }
+
+    # 2. Visual-arc hidden-fret beat missing S2 in e1 -> completes all 5 strings from e0
+    obs_arc_complete = {
+        "state": {"time": {"status": "absent"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "h",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 4},
+                            {"string": 2, "fret": 5},
+                            {"string": 3, "fret": 4},
+                            {"string": 4, "fret": 6},
+                            {"string": 5, "fret": 4},
+                        ],
+                    },
+                    {
+                        "start": 1920,
+                        "duration": "h",
+                        "status": "normal",
+                        "notes": [{"string": s, "fret": None} for s in (1, 3, 4, 5)],
+                    },
+                ],
+            }
+        ],
+        "relations": [],
+    }
+
+    # 3. Bar 139 pattern: q + q(short half-note stem, tied from b0) + e + e -> q + h(T) + e + e (no trailing rest)
+    obs_half_stem = {
+        "state": {"time": {"status": "absent"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "q", "status": "normal", "notes": [{"string": 1, "fret": 12}]},
+                    {
+                        "start": 960,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 12, "effects": ["sod"]}],
+                    },
+                    {"start": 1920, "duration": "e", "status": "normal", "notes": [{"string": 2, "fret": 6, "effects": ["ss"]}]},
+                    {"start": 2400, "duration": "e", "status": "normal", "notes": [{"string": 2, "fret": 12}]},
+                ],
+            }
+        ],
+        "relations": [{"kind": "tie", "start": [0, 0, 0], "end": [0, 1, 0]}],
+    }
+
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(observation=obs_stacc),
+            MeasureOcrInput(
+                observation=obs_arc_complete,
+                visual_glyphs=StringGlyphSummary(
+                    x_ratios_by_string={},
+                    zero_ratios_by_string={},
+                    stem_x_ratios=(0.25, 0.65),
+                ),
+                visual_ties=DetectedVisualTies(
+                    left_tie_strings=frozenset(),
+                    right_tie_strings=frozenset(),
+                    interior_arc_x_ratios=(0.45,),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_half_stem,
+                visual_glyphs=StringGlyphSummary(
+                    x_ratios_by_string={},
+                    zero_ratios_by_string={},
+                    stem_x_ratios=(0.20, 0.39, 0.66, 0.79),
+                    half_note_stem_x_ratios=(0.39,),
+                ),
+                visual_ties=DetectedVisualTies(
+                    left_tie_strings=frozenset(),
+                    right_tie_strings=frozenset(),
+                    interior_arc_x_ratios=(0.29,),
+                ),
+            ),
+        ],
+        metadata=SongMetadata(title="Staccato, Visual Arc, and Half-Note Stem Test"),
+        tuning_midi=parse_tuning("standard"),
+    )
+
+    assert validate_score_for_tuxguitar(score) == []
+
+    # Bar 1: S1, S2, S3 all have staccato=True; dead note S4 stays staccato=False
+    m1_b0 = score.tracks[0].measures[0].beats[0]
+    assert [(n.string, n.effects.staccato, n.effects.dead_note) for n in m1_b0.notes] == [
+        (1, True, False),
+        (2, True, False),
+        (3, True, False),
+        (4, False, True),
+    ]
+
+    # Bar 2: b1 completed all 5 tied strings including S2:5(T)
+    m2_b1 = score.tracks[0].measures[1].beats[1]
+    assert [(n.string, n.fret, n.tied) for n in m2_b1.notes] == [
+        (1, 4, True),
+        (2, 5, True),
+        (3, 4, True),
+        (4, 6, True),
+        (5, 4, True),
+    ]
+
+    # Bar 3: 4 beats total (no padded rest), b1 is /2 tied with slide
+    m3 = score.tracks[0].measures[2].beats
+    assert len(m3) == 4
+    assert m3[1].duration.value == 2
+    assert m3[1].notes[0].tied is True and m3[1].notes[0].effects.slide is True
+
+    # Unlabeled bend (empty mask above arrowhead) defaults to full-step (4 quarter-tones)
+    blank = np.zeros((100, 100), dtype=np.uint8)
+    assert _classify_bend_amount_label(blank, tip_x=50.0, tip_y=50.0, spacing=25.0) == 4

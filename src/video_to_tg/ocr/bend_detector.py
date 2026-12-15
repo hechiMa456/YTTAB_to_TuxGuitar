@@ -164,23 +164,43 @@ def _classify_bend_amount_label(
     tip_y: float,
     spacing: float,
 ) -> int:
-    """Classify text right above a bend arrowhead as half-step (2) vs full-step (4)."""
+    """Classify text right above a bend arrowhead as half-step (2) vs full-step (4).
+
+    Defaults to full-step (4 quarter-tones) when no label is printed or the target pitch
+    is ambiguous; returns half-step (2) only when a clear squarish '1/2' / '½' label sits
+    directly above the arrowhead tip.
+    """
     h, w = dark_mask.shape
     ly1 = max(0, int(round(tip_y - 2)))
     ly0 = max(0, int(round(tip_y - spacing * 1.7)))
     lx0 = max(0, int(round(tip_x - spacing * 1.2)))
     lx1 = min(w, int(round(tip_x + spacing * 1.2)))
     if ly1 - ly0 < 6 or lx1 - lx0 < 8:
-        return 2
+        return 4
 
-    lbl_band = dark_mask[ly0:ly1, lx0:lx1]
+    lbl_band = dark_mask[ly0:ly1, lx0:lx1].copy()
+    # Exclude a detached arrowhead triangle sitting directly at (tip_x, tip_y) at the bottom of
+    # lbl_band so the arrowhead itself is never mistaken for a squarish "1/2" text label!
+    n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(lbl_band, connectivity=8)
+    local_tip_x = tip_x - lx0
+    band_h = ly1 - ly0
+    for i in range(1, n_cc):
+        cx0 = int(cc_stats[i, cv2.CC_STAT_LEFT])
+        cy0 = int(cc_stats[i, cv2.CC_STAT_TOP])
+        cw = int(cc_stats[i, cv2.CC_STAT_WIDTH])
+        ch = int(cc_stats[i, cv2.CC_STAT_HEIGHT])
+        touches_tip_y = (cy0 + ch) >= (band_h - 4)
+        aligned_tip_x = (cx0 - 4) <= local_tip_x <= (cx0 + cw + 4)
+        if touches_tip_y and aligned_tip_x and cw <= spacing * 0.75 and ch <= spacing * 0.75:
+            lbl_band[cc_labels == i] = 0
+
     ys, xs = np.where(lbl_band > 0)
     if len(xs) < 10:
-        return 2
+        return 4
     lw = int(xs.max() - xs.min() + 1)
     lh = int(ys.max() - ys.min() + 1)
     aspect = lw / max(1.0, float(lh))
-    # "full" is a wide horizontal 4-letter word (aspect >= 1.85), while "1/2" / "½" is squarish (~0.8..1.6)
-    if aspect >= 1.85:
-        return 4
-    return 2
+    # "full" is a wide horizontal 4-letter word (aspect >= 1.85), while "1/2" / "½" is squarish (~0.60..1.65)
+    if 0.60 <= aspect <= 1.65 and lh >= max(6, int(round(spacing * 0.35))):
+        return 2
+    return 4

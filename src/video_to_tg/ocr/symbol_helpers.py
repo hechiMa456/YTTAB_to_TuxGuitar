@@ -41,6 +41,7 @@ class StringGlyphSummary:
     stem_x_ratios: tuple[float, ...] = ()
     non_x_strings_by_stem: tuple[frozenset[int], ...] = ()
     rest_x_ratios: tuple[float, ...] = ()
+    half_note_stem_x_ratios: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -255,6 +256,12 @@ def detect_x_and_zero_strings_in_crop(crop_rgb: np.ndarray) -> StringGlyphSummar
             continue
         stems.append((cx, sy, sh, bot))
     stem_x_ratios = tuple(float(cx / max(1, w)) for cx, _, _, _ in stems)
+    # Half-note TAB stems sit strictly below string 6 (short stub below the staff, never touching string 6)
+    half_note_stem_x_ratios = tuple(
+        float(cx / max(1, w))
+        for cx, sy, sh, _ in stems
+        if sy > y_s6 + spacing * 0.55 and sh <= spacing * 2.1
+    )
 
     # 2. Detect X and 0 glyphs across full barline interior [lx + 4 .. rx - 4]
     bx0 = min(w - 1, lx + 4)
@@ -306,10 +313,10 @@ def detect_x_and_zero_strings_in_crop(crop_rgb: np.ndarray) -> StringGlyphSummar
             # Unmistakable 'X': wide square glyph, solid crossing center, hollow left/right/bottom V-notches
             if (
                 gw >= spacing * 0.60
-                and center >= 0.80
+                and center >= 0.56
                 and bot_mid <= 0.22
-                and left_mid <= 0.08
-                and right_mid <= 0.08
+                and left_mid <= 0.12
+                and right_mid <= 0.12
                 and corners >= 0.35
             ):
                 x_map.setdefault(s_idx, []).append(x_ratio)
@@ -318,6 +325,11 @@ def detect_x_and_zero_strings_in_crop(crop_rgb: np.ndarray) -> StringGlyphSummar
                 z_map.setdefault(s_idx, []).append(x_ratio)
 
     # 3. Record which strings have non-X printed glyph ink directly at each stem X
+    # Erase vertical note stems (v_lines) first so a long stem from S1 never leaks ink onto S2..S6!
+    clean_no_stems = clean.copy()
+    if v_lines is not None:
+        v_dil = cv2.dilate(v_lines, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 1)))
+        clean_no_stems[v_dil > 0] = 0
     non_x_per_stem: list[frozenset[int]] = []
     half_win = max(6, int(round(spacing * 0.38)))
     x_tol = max(0.015, (spacing * 0.55) / max(1, w))
@@ -331,7 +343,7 @@ def detect_x_and_zero_strings_in_crop(crop_rgb: np.ndarray) -> StringGlyphSummar
             by0 = max(0, int(round(sy - spacing * 0.30)))
             by1 = min(h, int(round(sy + spacing * 0.35)))
             if by1 > by0 and wx1 > wx0:
-                ink = int((clean[by0:by1, wx0:wx1] > 0).sum())
+                ink = int((clean_no_stems[by0:by1, wx0:wx1] > 0).sum())
                 if ink >= max(24, int(spacing * spacing * 0.06)):
                     occ.add(s_idx)
         non_x_per_stem.append(frozenset(occ))
@@ -370,6 +382,7 @@ def detect_x_and_zero_strings_in_crop(crop_rgb: np.ndarray) -> StringGlyphSummar
         stem_x_ratios=stem_x_ratios,
         non_x_strings_by_stem=tuple(non_x_per_stem),
         rest_x_ratios=tuple(merged_rest_xs),
+        half_note_stem_x_ratios=half_note_stem_x_ratios,
     )
 
 
