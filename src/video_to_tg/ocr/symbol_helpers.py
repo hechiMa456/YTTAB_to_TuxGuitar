@@ -313,8 +313,8 @@ def detect_x_and_zero_strings_in_crop(crop_rgb: np.ndarray) -> StringGlyphSummar
                 and corners >= 0.35
             ):
                 x_map.setdefault(s_idx, []).append(x_ratio)
-            # Unmistakable '0': hollow center, solid left & right walls
-            elif center <= 0.10 and left_mid >= 0.55 and right_mid >= 0.55:
+            # Unmistakable '0': hollow center, solid left & right walls, closed bottom
+            elif center <= 0.10 and left_mid >= 0.45 and right_mid >= 0.45 and bot_mid >= 0.30:
                 z_map.setdefault(s_idx, []).append(x_ratio)
 
     # 3. Record which strings have non-X printed glyph ink directly at each stem X

@@ -1264,3 +1264,398 @@ def test_oblique_bend_s1_half_note_tie_and_bar184_hidden_to_printed_phantom_bloc
         (5, 0, False, True),
         (6, 3, False, False),
     ]
+
+
+
+def test_single_string_shift_zero_vs_x_protection_and_explicit_dead_chord() -> None:
+    """Verify 1-string shift + tie propagation, beat-local 0-vs-X protection, and explicit X chord tie rejection."""
+    from video_to_tg.ocr.symbol_helpers import DetectedVisualTies, StringGlyphSummary
+
+    # 1. Single-string shift: b3 S2:11 -> S1:11 using OpenCV ink {1}, propagating to tied b4
+    obs_shift = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "e", "status": "normal", "notes": [{"string": 4, "fret": 13}]},
+                    {"start": 480, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 11}]},
+                    {"start": 960, "duration": "e", "status": "normal", "notes": [{"string": 2, "fret": 12}]},
+                    {"start": 1440, "duration": "e", "status": "normal", "notes": [{"string": 2, "fret": 11}]},
+                    {"start": 1920, "duration": "h", "status": "normal", "notes": [{"string": 2, "fret": None}]},
+                ],
+            }
+        ],
+        "relations": [{"kind": "tie", "start": [0, 3, 0], "end": [0, 4, 0]}],
+    }
+
+    # 2. Beat-local 0-vs-X: b1 has X on S5 (x=0.33), b0 has open S5:0 (x=0.19) -> S5:0 MUST remain open 0!
+    obs_zero_x = {
+        "state": {"time": {"status": "absent"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 2, "fret": 2},
+                            {"string": 3, "fret": 2},
+                            {"string": 4, "fret": 2},
+                            {"string": 5, "fret": 0},
+                        ],
+                    },
+                    {
+                        "start": 960,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": s, "fret": "x"} for s in (2, 3, 4, 5)],
+                    },
+                    {"start": 1920, "duration": "h", "status": "rest", "notes": []},
+                ],
+            }
+        ],
+        "relations": [],
+    }
+
+    # 3. Explicit dead-note 'x' chord at b2 with hallucinated local ties from b1 -> MUST stay dead_note X!
+    obs_dead_chord = {
+        "state": {"time": {"status": "absent"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 4},
+                            {"string": 2, "fret": 5},
+                            {"string": 3, "fret": 6},
+                            {"string": 4, "fret": 6},
+                            {"string": 5, "fret": 4},
+                        ],
+                    },
+                    {
+                        "start": 960,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": s, "fret": None} for s in (1, 3, 4, 5)],
+                    },
+                    {
+                        "start": 1920,
+                        "duration": "h",
+                        "status": "normal",
+                        "notes": [{"string": s, "fret": "x"} for s in (1, 2, 3, 4, 5)],
+                    },
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": [0, 0, 0], "end": [0, 1, 0]},
+            {"kind": "tie", "start": [0, 0, 2], "end": [0, 1, 1]},
+            {"kind": "tie", "start": [0, 0, 3], "end": [0, 1, 2]},
+            {"kind": "tie", "start": [0, 1, 0], "end": [0, 2, 0]},
+            {"kind": "tie", "start": [0, 1, 1], "end": [0, 2, 1]},
+            {"kind": "tie", "start": [0, 1, 2], "end": [0, 2, 2]},
+        ],
+    }
+
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs_shift,
+                visual_glyphs=StringGlyphSummary(
+                    x_ratios_by_string={},
+                    zero_ratios_by_string={},
+                    stem_x_ratios=(0.17, 0.29, 0.42, 0.55, 0.68),
+                    non_x_strings_by_stem=(
+                        frozenset({4}),
+                        frozenset({3}),
+                        frozenset({2}),
+                        frozenset({1}),
+                        frozenset(),
+                    ),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_zero_x,
+                visual_glyphs=StringGlyphSummary(
+                    x_ratios_by_string={3: [0.33], 5: [0.33]},
+                    zero_ratios_by_string={},
+                    stem_x_ratios=(0.19, 0.33),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_dead_chord,
+                visual_ties=DetectedVisualTies(
+                    left_tie_strings=frozenset(),
+                    right_tie_strings=frozenset(),
+                    interior_arc_x_ratios=(0.25,),
+                ),
+            ),
+        ],
+        metadata=SongMetadata(title="Shift, 0-vs-X, and Dead Chord Protection"),
+        tuning_midi=parse_tuning("standard"),
+    )
+
+    assert validate_score_for_tuxguitar(score) == []
+
+    # Bar 1: b3 shifted to S1:11, b4 propagated to S1:11(T)
+    m1 = score.tracks[0].measures[0].beats
+    assert [(n.string, n.fret, n.tied) for n in m1[3].notes] == [(1, 11, False)]
+    assert [(n.string, n.fret, n.tied) for n in m1[4].notes] == [(1, 11, True)]
+
+    # Bar 2: b0 S5:0 stays open 0 (not dead_note!), b1 stays all dead_note X
+    m2 = score.tracks[0].measures[1].beats
+    s5_b0 = next(n for n in m2[0].notes if n.string == 5)
+    assert s5_b0.fret == 0 and s5_b0.effects.dead_note is False
+    assert all(n.effects.dead_note for n in m2[1].notes)
+
+    # Bar 3: b1 completes all 5 tied strings (including S2:5), b2 stays all 5 dead_note X
+    m3 = score.tracks[0].measures[2].beats
+    assert [(n.string, n.fret, n.tied) for n in m3[1].notes] == [
+        (1, 4, True),
+        (2, 5, True),
+        (3, 6, True),
+        (4, 6, True),
+        (5, 4, True),
+    ]
+    assert all(n.effects.dead_note and not n.tied for n in m3[2].notes) and len(m3[2].notes) == 5
+
+
+def test_multi_bend_triplet_cross_bar_bend_and_overflow_chord_ties() -> None:
+    """Verify multi-bend unison mapping + 3:2 triplet, phantom overflow drop + cross-bar bend, and N-1/N tie fix."""
+    from video_to_tg.ocr.bend_detector import DetectedVisualBend
+    from video_to_tg.ocr.symbol_helpers import DetectedVisualTies, StringGlyphSummary
+
+    # 1. Multi-bend + 3:2 triplet + dense chord duplicate string [1,2,3,4,6,6] -> [1,2,3,4,5,6]
+    obs_multi_bend = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "h",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 4},
+                            {"string": 2, "fret": 4},
+                            {"string": 3, "fret": 4},
+                            {"string": 4, "fret": 4},
+                            {"string": 6, "fret": 6},
+                            {"string": 6, "fret": 4},
+                        ],
+                    },
+                    {
+                        "start": 1920,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 13}, {"string": 2, "fret": 15, "effects": ["hammer"]}],
+                    },
+                    {
+                        "start": 2880,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 14}, {"string": 2, "fret": 16, "effects": ["hammer"]}],
+                    },
+                    {
+                        "start": 3840,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 16}, {"string": 2, "fret": 18, "effects": ["hammer"]}],
+                    },
+                ],
+            }
+        ],
+        "relations": [],
+    }
+
+    # 2. Whole note with phantom overflow event (bar number 151 > max_fret) -> clean /1
+    obs_whole_overflow = {
+        "state": {"time": {"status": "absent"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 14}, {"string": 2, "fret": 16}],
+                    },
+                    {
+                        "start": 3840,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 151}, {"string": 2, "fret": None}],
+                    },
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": [0, 0, 0], "end": [0, 1, 0]},
+            {"kind": "tie", "start": [0, 0, 1], "end": [0, 1, 1]},
+        ],
+    }
+
+    # 3. Tied whole-note continuation with bend arrow -> bends S2:16 in BOTH Bar 2 and Bar 3!
+    obs_tied_bend = {
+        "state": {"time": {"status": "absent"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 14}, {"string": 2, "fret": 16}],
+                    }
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": "left", "end": [0, 0, 0]},
+            {"kind": "tie", "start": "left", "end": [0, 0, 1]},
+        ],
+    }
+
+    # 4. Oval 6-string whole note with overflow string 7 [1,2,3,4,6,7] -> [1,2,3,4,5,6]
+    obs_oval_overflow = {
+        "state": {"time": {"status": "absent"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 4},
+                            {"string": 2, "fret": 4},
+                            {"string": 3, "fret": 5},
+                            {"string": 4, "fret": 6},
+                            {"string": 6, "fret": 6},
+                            {"string": 7, "fret": 4},
+                        ],
+                    }
+                ],
+            }
+        ],
+        "relations": [],
+    }
+
+    # 5. Next bar 2/4 parenthesized tied chord -> all 6 strings tied cleanly
+    obs_next_24 = {
+        "state": {"time": {"status": "observed", "value": "2/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "h",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 4},
+                            {"string": 2, "fret": 4},
+                            {"string": 3, "fret": 5},
+                            {"string": 4, "fret": 6},
+                            {"string": 5, "fret": 6},
+                            {"string": 6, "fret": 4},
+                        ],
+                    }
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": "left", "end": [0, 0, 0]},
+            {"kind": "tie", "start": "left", "end": [0, 0, 1]},
+            {"kind": "tie", "start": "left", "end": [0, 0, 2]},
+            {"kind": "tie", "start": "left", "end": [0, 0, 3]},
+        ],
+    }
+
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs_multi_bend,
+                visual_bends=[
+                    DetectedVisualBend(quarter_tones=2, tip_x_ratio=0.55, start_x_ratio=0.47, target_string=2),
+                    DetectedVisualBend(quarter_tones=2, tip_x_ratio=0.72, start_x_ratio=0.64, target_string=2),
+                    DetectedVisualBend(quarter_tones=2, tip_x_ratio=0.89, start_x_ratio=0.81, target_string=2),
+                ],
+                visual_glyphs=StringGlyphSummary(
+                    x_ratios_by_string={},
+                    zero_ratios_by_string={},
+                    stem_x_ratios=(0.14, 0.43, 0.60, 0.76),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_whole_overflow,
+                visual_ties=DetectedVisualTies(
+                    left_tie_strings=frozenset(),
+                    right_tie_strings=frozenset({2}),
+                    interior_arc_x_ratios=(),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_tied_bend,
+                visual_bends=[
+                    DetectedVisualBend(quarter_tones=2, tip_x_ratio=0.82, start_x_ratio=0.62, target_string=1),
+                ],
+                visual_ties=DetectedVisualTies(
+                    left_tie_strings=frozenset({1, 2}),
+                    right_tie_strings=frozenset(),
+                    interior_arc_x_ratios=(),
+                ),
+            ),
+            MeasureOcrInput(observation=obs_oval_overflow),
+            MeasureOcrInput(
+                observation=obs_next_24,
+                visual_ties=DetectedVisualTies(
+                    left_tie_strings=frozenset({1, 2, 5, 6}),
+                    right_tie_strings=frozenset(),
+                    interior_arc_x_ratios=(),
+                ),
+            ),
+        ],
+        metadata=SongMetadata(title="Multi-Bend, Triplet, and Cross-Bar Tie Test"),
+        tuning_midi=parse_tuning("standard"),
+    )
+
+    assert validate_score_for_tuxguitar(score) == []
+
+    # Bar 1: 6-string chord repaired, half note + 3x quarter-note triplets, all 3 bent on S2 (no hammer)
+    m1 = score.tracks[0].measures[0].beats
+    assert [(n.string, n.fret) for n in m1[0].notes] == [(1, 4), (2, 4), (3, 4), (4, 4), (5, 6), (6, 4)]
+    assert m1[0].duration.value == 2
+    for bi in (1, 2, 3):
+        assert m1[bi].duration.value == 4
+        assert m1[bi].duration.tuplet_enters == 3 and m1[bi].duration.tuplet_times == 2
+        s1 = next(n for n in m1[bi].notes if n.string == 1)
+        s2 = next(n for n in m1[bi].notes if n.string == 2)
+        assert s1.effects.bend is None
+        assert s2.effects.bend is not None and s2.effects.hammer is False
+
+    # Bar 2 & Bar 3: Bar 2 is clean whole note with S2:16 bend propagated from Bar 3's tied unison bend
+    m2 = score.tracks[0].measures[1].beats
+    assert len(m2) == 1 and m2[0].duration.value == 1
+    assert next(n for n in m2[0].notes if n.string == 2).effects.bend is not None
+    m3 = score.tracks[0].measures[2].beats
+    assert len(m3) == 1 and m3[0].duration.value == 1
+    assert next(n for n in m3[0].notes if n.string == 2).effects.bend is not None
+    assert next(n for n in m3[0].notes if n.string == 1).effects.bend is None
+
+    # Bar 4 & Bar 5: [1,2,3,4,6,7] repaired to [1,2,3,4,5,6] and all 6 strings tied in Bar 5
+    m4 = score.tracks[0].measures[3].beats
+    assert [(n.string, n.fret) for n in m4[0].notes] == [(1, 4), (2, 4), (3, 5), (4, 6), (5, 6), (6, 4)]
+    m5 = score.tracks[0].measures[4].beats
+    assert all(n.tied for n in m5[0].notes) and len(m5[0].notes) == 6

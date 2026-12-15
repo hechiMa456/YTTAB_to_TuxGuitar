@@ -38,7 +38,10 @@ from video_to_tg.media.fetcher import fetch_media
 from video_to_tg.media.video_reader import VideoReader
 from video_to_tg.ocr.assets import ensure_model_assets
 from video_to_tg.ocr.bar_number import read_printed_bar_number
-from video_to_tg.ocr.bend_detector import DetectedVisualBend, detect_visual_bend_in_crop
+from video_to_tg.ocr.bend_detector import (
+    DetectedVisualBend,
+    detect_visual_bends_in_crop,
+)
 from video_to_tg.ocr.layout_onnx import LayoutMeasureBox, OnnxLayoutDetector, crop_measure_for_ocr
 from video_to_tg.ocr.llama_engine import ScoreOcrEngine
 from video_to_tg.ocr.observation_adapter import MeasureOcrInput, assemble_observations_to_score
@@ -105,7 +108,7 @@ class _ExtractedMeasureCrop:
     start_sec: float | None
     end_sec: float | None
     mode: str = "tab"
-    visual_bend: DetectedVisualBend | None = None
+    visual_bends: list[DetectedVisualBend] = field(default_factory=list)
     visual_tremolos: list[DetectedVisualTremolo] = field(default_factory=list)
     visual_glyphs: StringGlyphSummary | None = None
     visual_ties: DetectedVisualTies | None = None
@@ -257,7 +260,7 @@ def _extract_unique_measures_from_video(
                     continue
 
                 crop_rgb = crop_measure_for_ocr(page.clean_image, b, is_dark_theme=is_dark_theme)
-                vis_bend = detect_visual_bend_in_crop(crop_rgb)
+                vis_bends = detect_visual_bends_in_crop(crop_rgb)
                 vis_trems = detect_visual_tremolos_in_crop(crop_rgb)
                 vis_glyphs = detect_x_and_zero_strings_in_crop(crop_rgb)
                 vis_ties = detect_visual_ties_in_crop(crop_rgb)
@@ -274,7 +277,7 @@ def _extract_unique_measures_from_video(
                         start_sec=t0,
                         end_sec=t1,
                         mode=b.mode,
-                        visual_bend=vis_bend,
+                        visual_bends=vis_bends,
                         visual_tremolos=vis_trems,
                         visual_glyphs=vis_glyphs,
                         visual_ties=vis_ties,
@@ -305,7 +308,7 @@ def _extract_unique_measures_from_video(
             )
             trusted_bn = bar_num if (bar_num is not None and bn_conf >= 0.80) else None
             crop_rgb = crop_measure_for_ocr(strip.image_bgr, b, is_dark_theme=is_dark_theme)
-            vis_bend = detect_visual_bend_in_crop(crop_rgb)
+            vis_bends = detect_visual_bends_in_crop(crop_rgb)
             vis_trems = detect_visual_tremolos_in_crop(crop_rgb)
             vis_glyphs = detect_x_and_zero_strings_in_crop(crop_rgb)
             vis_ties = detect_visual_ties_in_crop(crop_rgb)
@@ -319,7 +322,7 @@ def _extract_unique_measures_from_video(
                     start_sec=t0,
                     end_sec=t1,
                     mode=b.mode,
-                    visual_bend=vis_bend,
+                    visual_bends=vis_bends,
                     visual_tremolos=vis_trems,
                     visual_glyphs=vis_glyphs,
                     visual_ties=vis_ties,
@@ -477,7 +480,7 @@ def run_pipeline(config: PipelineConfig) -> PipelineResult:
                     source_start_sec=m.start_sec,
                     source_end_sec=m.end_sec,
                     crop_image_name=measure_relpaths[idx],
-                    visual_bend=m.visual_bend,
+                    visual_bends=m.visual_bends,
                     visual_tremolos=m.visual_tremolos,
                     visual_glyphs=m.visual_glyphs,
                     visual_ties=m.visual_ties,
