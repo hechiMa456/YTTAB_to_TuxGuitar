@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "video-to-tg"
+version = "0.1.0"
+description = "Convert YouTube/local guitar TAB videos into TuxGuitar 2.0 (.tg) files and sync_points.json"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7",
+    "typer>=0.12",
+    "rich>=13.7",
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "opencv-python-headless>=4.10",
+    "Pillow>=10.3",
+    "librosa>=0.10.2",
+    "soundfile>=0.12.1",
+    "yt-dlp>=2025.1.1",
+    "onnxruntime-directml>=1.19.0; sys_platform == 'win32'",
+    "onnxruntime>=1.19.0; sys_platform != 'win32'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2",
+]
+
+[project.scripts]
+video-to-tg = "video_to_tg.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/video_to_tg"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

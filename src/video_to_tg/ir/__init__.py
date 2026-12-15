@@ -1,0 +1,52 @@
+"""Intermediate representation (ScoreIR) and sync_points.json schemas."""
+
+from video_to_tg.ir.schema import (
+    BeatIR,
+    BendPointIR,
+    ChannelIR,
+    ChordIR,
+    DurationIR,
+    GraceNoteIR,
+    HarmonicIR,
+    MarkerIR,
+    MeasureHeaderIR,
+    NoteEffectIR,
+    NoteIR,
+    ScoreIR,
+    SongMetadata,
+    StrokeIR,
+    TempoIR,
+    TimeSignatureIR,
+    TrackIR,
+    TrackMeasureIR,
+    TrillIR,
+)
+from video_to_tg.ir.sync_schema import SyncPoint, SyncPointsFile
+from video_to_tg.ir.tuning import TUNING_PRESETS, format_tuning, parse_tuning
+
+__all__ = [
+    "BeatIR",
+    "BendPointIR",
+    "ChannelIR",
+    "ChordIR",
+    "DurationIR",
+    "GraceNoteIR",
+    "HarmonicIR",
+    "MarkerIR",
+    "MeasureHeaderIR",
+    "NoteEffectIR",
+    "NoteIR",
+    "ScoreIR",
+    "SongMetadata",
+    "StrokeIR",
+    "SyncPoint",
+    "SyncPointsFile",
+    "TUNING_PRESETS",
+    "TempoIR",
+    "TimeSignatureIR",
+    "TrackIR",
+    "TrackMeasureIR",
+    "TrillIR",
+    "format_tuning",
+    "parse_tuning",
+]

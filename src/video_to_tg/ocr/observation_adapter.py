@@ -1,0 +1,1337 @@
+"""Full adapter converting GuitarOCR Observation JSON stream into ScoreIR (TuxGuitar 2.0 ready).
+
+Handles:
+- Printed time signature & key signature state inheritance across measures
+- Exact visual durations: w, h, q, e, s, t, f + dots (., ..) + tuplets ([3:2], [5:4], etc.) + rests
+- All TAB notes (strings 1..6, frets 0..29, dead notes 'x')
+- Note & event effects (bend, hammer, slide, vibrato, ghost, accent, staccato, tap, harmonic,
+  grace, trill, tremolo, pick_down/up, stroke_down/up, chord:NAME)
+- Local AND cross-measure relations (tie resolution with hidden-fret inheritance, hammer,
+  slide, palm mute spans, let ring spans)
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Literal, cast
+from urllib.parse import unquote
+
+from video_to_tg.ir.schema import (
+    BeatIR,
+    BendPointIR,
+    ChannelIR,
+    DurationIR,
+    DurationValue,
+    GraceNoteIR,
+    GraceTransitionName,
+    HarmonicIR,
+    HarmonicTypeName,
+    MeasureHeaderIR,
+    NoteEffectIR,
+    NoteIR,
+    ScoreIR,
+    SongMetadata,
+    StrokeIR,
+    TempoIR,
+    TimeSignatureIR,
+    TrackIR,
+    TrackMeasureIR,
+    TrillIR,
+)
+from video_to_tg.ocr.bend_detector import DetectedVisualBend
+from video_to_tg.ocr.symbol_helpers import (
+    DetectedVisualTies,
+    DetectedVisualTremolo,
+    StringGlyphSummary,
+)
+from video_to_tg.tg_io.chords import build_chord_ir, is_valid_chord_symbol
+from video_to_tg.tg_io.constants import WHOLE_PRECISE_DURATION
+from video_to_tg.tg_io.validator import (
+    decompose_precise_duration,
+    duration_to_precise,
+    sanitize_score_for_tuxguitar,
+)
+
+_DUR_LETTER_MAP: dict[str, DurationValue] = {
+    "w": 1,
+    "h": 2,
+    "q": 4,
+    "e": 8,
+    "s": 16,
+    "t": 32,
+    "f": 64,
+}
+
+_DURATION_RE = re.compile(
+    r"^(?P<base>[whqestf])(?P<dots>\.{0,2})(?:\[(?P<enters>\d+):(?P<times>\d+)\])?$"
+)
+_TIME_RE = re.compile(r"^(\d{1,2})/(\d{1,2})$")
+
+
+@dataclass
+class MeasureOcrInput:
+    """One cropped measure image's OCR output plus optional source video timing & visual cues."""
+
+    observation: dict[str, Any]
+    source_start_sec: float | None = None
+    source_end_sec: float | None = None
+    crop_image_name: str | None = None
+    visual_bend: DetectedVisualBend | None = None
+    visual_tremolos: list[DetectedVisualTremolo] = field(default_factory=list)
+    visual_glyphs: StringGlyphSummary | None = None
+    visual_ties: DetectedVisualTies | None = None
+    visual_stroke_arrows: tuple[float, ...] | None = None
+    printed_bar_number: int | None = None
+
+
+def parse_observation_duration(raw: str | None) -> DurationIR:
+    """Parse GuitarOCR duration strings like ``q``, ``e.``, ``s[3:2]``, ``h..``."""
+    if not raw or not isinstance(raw, str):
+        return DurationIR(value=4)
+    s = raw.strip().lower()
+    m = _DURATION_RE.match(s)
+    if not m:
+        # Fallback: extract first recognized duration letter
+        for ch in s:
+            if ch in _DUR_LETTER_MAP:
+                return DurationIR(value=_DUR_LETTER_MAP[ch])
+        return DurationIR(value=4)
+
+    val = _DUR_LETTER_MAP[m.group("base")]
+    dots = m.group("dots") or ""
+    enters = int(m.group("enters")) if m.group("enters") else 1
+    times = int(m.group("times")) if m.group("times") else 1
+    enters = max(1, min(13, enters))
+    times = max(1, min(13, times))
+    return DurationIR(
+        value=val,
+        dotted=(len(dots) == 1),
+        double_dotted=(len(dots) >= 2),
+        tuplet_enters=enters,
+        tuplet_times=times,
+    )
+
+
+def _signed_key_to_tg(signed_key: int) -> int:
+    """Convert signed fifths (-7..7) into TuxGuitar keySignature (0=C, 1..7 sharps, 8..14 flats)."""
+    if 0 <= signed_key <= 7:
+        return signed_key
+    if -7 <= signed_key <= -1:
+        return 7 + abs(signed_key)
+    return 0
+
+
+def _apply_note_effect_token(eff: NoteEffectIR, token: str) -> None:
+    t = token.strip()
+    if not t:
+        return
+    if t in ("dead", "x"):
+        eff.dead_note = True
+    elif t == "vib":
+        eff.vibrato = True
+    elif t == "hammer":
+        eff.hammer = True
+    elif t in ("sl", "ss", "sib", "sia", "sod", "sou"):
+        eff.slide = True
+    elif t == "ghost":
+        eff.ghost_note = True
+    elif t == "accent":
+        eff.accentuated = True
+    elif t == "heavy":
+        eff.heavy_accentuated = True
+    elif t == "stacc":
+        eff.staccato = True
+    elif t == "tap":
+        eff.tapping = True
+    elif t.startswith("bend:"):
+        # Format: bend:<kind>:<value_semitones_or_quartertones>
+        parts = t.split(":")
+        val_raw = 4
+        if len(parts) >= 3:
+            try:
+                # GuitarOCR bend value is in quarter-tones or half-steps; clamp cleanly to 1..12
+                parsed = abs(int(parts[2]))
+                val_raw = max(2, min(12, parsed * 2 if parsed <= 4 else parsed))
+            except ValueError:
+                val_raw = 4
+        kind = parts[1].lower() if len(parts) >= 2 else "bend"
+        if "release" in kind or "br" in kind:
+            eff.bend = [
+                BendPointIR(position=0, value=0),
+                BendPointIR(position=6, value=val_raw),
+                BendPointIR(position=12, value=0),
+            ]
+        elif "pre" in kind:
+            eff.bend = [
+                BendPointIR(position=0, value=val_raw),
+                BendPointIR(position=12, value=val_raw),
+            ]
+        else:
+            eff.bend = [
+                BendPointIR(position=0, value=0),
+                BendPointIR(position=6, value=val_raw),
+                BendPointIR(position=12, value=val_raw),
+            ]
+    elif t.startswith("harm:"):
+        ht_raw = t.split(":", 1)[1].lower()
+        hmap: dict[str, HarmonicTypeName] = {
+            "natural": "N.H",
+            "nh": "N.H",
+            "n.h": "N.H",
+            "artificial": "A.H",
+            "ah": "A.H",
+            "a.h": "A.H",
+            "pinch": "P.H",
+            "ph": "P.H",
+            "p.h": "P.H",
+            "semi": "S.H",
+            "sh": "S.H",
+            "s.h": "S.H",
+            "tap": "T.H",
+            "tapped": "T.H",
+            "th": "T.H",
+            "t.h": "T.H",
+        }
+        eff.harmonic = HarmonicIR(type=hmap.get(ht_raw, "N.H"), data=0)
+    elif t == "trem":
+        eff.tremolo_picking = 16
+    elif t.startswith("trem:"):
+        try:
+            d = int(t.split(":", 1)[1])
+            if d in (8, 16, 32):
+                eff.tremolo_picking = cast(Literal[8, 16, 32], d)
+        except ValueError:
+            pass
+    elif t.startswith("trill:"):
+        m = re.match(r"^trill:f(\d+)(?::(\d+))?", t)
+        if m:
+            fret = max(0, min(29, int(m.group(1))))
+            dur_val = int(m.group(2)) if m.group(2) else 16
+            if dur_val not in (16, 32, 64):
+                dur_val = 16
+            eff.trill = TrillIR(fret=fret, duration=cast(Literal[16, 32, 64], dur_val))
+    elif t.startswith("grace:"):
+        parts = t.split(":")
+        fret = 0
+        dead = False
+        if len(parts) >= 2:
+            if parts[1] == "x":
+                dead = True
+            else:
+                m = re.match(r"^f(\d+)", parts[1])
+                if m:
+                    fret = max(0, min(29, int(m.group(1))))
+        dur_val = 32
+        trans: GraceTransitionName = "none"
+        on_beat = False
+        for p in parts[2:]:
+            if p in ("16", "32", "64"):
+                dur_val = int(p)
+            elif p in ("none", "slide", "bend", "hammer"):
+                trans = cast(GraceTransitionName, p)
+            elif p == "1":
+                on_beat = True
+        eff.grace = GraceNoteIR(
+            fret=fret,
+            duration=cast(Literal[16, 32, 64], dur_val),
+            transition=trans,
+            on_beat=on_beat,
+            dead=dead,
+        )
+
+
+def _apply_event_effect_token(
+    beat: BeatIR,
+    token: str,
+    num_strings: int,
+    include_chords: bool = False,
+) -> None:
+    t = token.strip()
+    if not t:
+        return
+    if t == "pick_down":
+        beat.pick_stroke = "down"
+    elif t == "pick_up":
+        beat.pick_stroke = "up"
+    elif t == "stroke_down":
+        beat.stroke = StrokeIR(direction="down", value=16)
+    elif t == "stroke_up":
+        beat.stroke = StrokeIR(direction="up", value=16)
+    elif t == "fade":
+        for n in beat.notes:
+            n.effects.fade_in = True
+    elif t == "trem":
+        for n in beat.notes:
+            if n.effects.tremolo_picking is None:
+                n.effects.tremolo_picking = 16
+    elif t.startswith("trem:"):
+        try:
+            d = int(t.split(":", 1)[1])
+            if d in (8, 16, 32):
+                for n in beat.notes:
+                    n.effects.tremolo_picking = cast(Literal[8, 16, 32], d)
+        except ValueError:
+            pass
+    elif t.startswith("chord:"):
+        if include_chords:
+            name = unquote(t.split(":", 1)[1]).strip()
+            if name and is_valid_chord_symbol(name):
+                beat.chord = build_chord_ir(name, num_strings=num_strings)
+    elif t.startswith("text:"):
+        txt = unquote(t.split(":", 1)[1]).strip()
+        if txt:
+            beat.text = txt
+
+
+def _select_primary_voice(obs: dict[str, Any]) -> tuple[int, list[dict[str, Any]]]:
+    voices = obs.get("voices")
+    if not isinstance(voices, list) or not voices:
+        return 0, []
+    # Prefer voice 0, else the voice with the most events
+    for v in voices:
+        if isinstance(v, dict) and v.get("voice") == 0 and isinstance(v.get("events"), list):
+            return 0, v["events"]
+    best_v = max(
+        (v for v in voices if isinstance(v, dict) and isinstance(v.get("events"), list)),
+        key=lambda v: len(v["events"]),
+        default=None,
+    )
+    if best_v is None:
+        return 0, []
+    return int(best_v.get("voice") or 0), best_v["events"]
+
+
+@dataclass
+class _OpenSpanState:
+    pm_active: bool = False
+    let_ring_active: bool = False
+    outgoing_ties_by_string: dict[int, int] = field(default_factory=dict)  # string -> fret
+    last_beat_notes_by_string: dict[int, tuple[int, bool]] = field(
+        default_factory=dict
+    )  # string -> (fret, was_dead_note)
+    right_tie_strings: frozenset[int] = field(default_factory=frozenset)
+
+
+def assemble_observations_to_score(
+    items: list[MeasureOcrInput],
+    metadata: SongMetadata,
+    tuning_midi: list[int],
+    bpm: float = 120.0,
+    include_chords: bool = False,
+    max_fret: int = 24,
+) -> ScoreIR:
+    """Assemble a chronological sequence of GuitarOCR Observation JSON dicts into a valid ScoreIR."""
+    num_strings = max(1, len(tuning_midi))
+    if not items:
+        return sanitize_score_for_tuxguitar(
+            ScoreIR(
+                metadata=metadata,
+                channels=[ChannelIR(id=1, bank=0, program=29, name="Overdriven Guitar")],
+                measure_headers=[MeasureHeaderIR(number=1, tempo=TempoIR(bpm=bpm))],
+                tracks=[TrackIR(name="Guitar", channel_id=1, strings=list(tuning_midi), measures=[TrackMeasureIR()])],
+            )
+        )
+
+    headers: list[MeasureHeaderIR] = []
+    track_measures: list[TrackMeasureIR] = []
+
+    cur_ts = TimeSignatureIR(numerator=4, denominator=4)
+    cur_key = 0
+    open_state = _OpenSpanState()
+    prev_printed_bar_num: int | None = None
+    prev_printed_bar_idx: int | None = None
+
+    for bar_idx, item in enumerate(items):
+        obs = item.observation or {}
+        warnings: list[str] = []
+        if "_error" in obs:
+            warnings.append(f"OCR error: {obs['_error']}")
+        if (
+            item.printed_bar_number is not None
+            and prev_printed_bar_num is not None
+            and prev_printed_bar_idx is not None
+        ):
+            expected_delta = bar_idx - prev_printed_bar_idx
+            actual_delta = item.printed_bar_number - prev_printed_bar_num
+            if actual_delta > expected_delta and (actual_delta - expected_delta) <= 8:
+                warnings.append(
+                    f"Possible skipped bar(s): printed bar number jumped {prev_printed_bar_num} -> {item.printed_bar_number} over {expected_delta} bar(s)."
+                )
+        if item.printed_bar_number is not None:
+            prev_printed_bar_num = item.printed_bar_number
+            prev_printed_bar_idx = bar_idx
+
+        # 1. State inheritance (time signature, key signature)
+        state = obs.get("state") if isinstance(obs.get("state"), dict) else {}
+        time_fact = state.get("time") if isinstance(state.get("time"), dict) else None
+        if time_fact and time_fact.get("status") == "observed" and isinstance(time_fact.get("value"), str):
+            tm = _TIME_RE.match(time_fact["value"].strip())
+            if tm:
+                num, den = int(tm.group(1)), int(tm.group(2))
+                if 1 <= num <= 32 and den in (1, 2, 4, 8, 16, 32):
+                    cur_ts = TimeSignatureIR(numerator=num, denominator=cast(Any, den))
+
+        key_fact = state.get("key") if isinstance(state.get("key"), dict) else None
+        if key_fact and key_fact.get("status") == "observed" and isinstance(key_fact.get("value"), int):
+            cur_key = _signed_key_to_tg(key_fact["value"])
+
+        # 2. Parse primary voice events
+        primary_voice_id, raw_events = _select_primary_voice(obs)
+        beats: list[BeatIR] = []
+        # Map (event_idx, note_idx) -> NoteIR for relation linking
+        note_lookup: dict[tuple[int, int], NoteIR] = {}
+        # Track notes whose fret was printed as null (hidden tied fret) so we resolve them from ties
+        null_fret_notes: set[tuple[int, int]] = set()
+
+        for ev_idx, ev in enumerate(raw_events):
+            if not isinstance(ev, dict):
+                continue
+            dur = parse_observation_duration(ev.get("duration"))
+            status = str(ev.get("status") or "normal").lower()
+            raw_notes = ev.get("notes") if isinstance(ev.get("notes"), list) else []
+            start_tick = ev.get("start") if isinstance(ev.get("start"), int) else None
+
+            if status == "rest" or not raw_notes:
+                beat = BeatIR(
+                    duration=dur,
+                    is_rest=True,
+                    notes=[],
+                    start_tick_in_measure=start_tick,
+                    confidence=0.95,
+                )
+            else:
+                notes: list[NoteIR] = []
+                seen_strings_in_beat: set[int] = set()
+                for n_idx, rn in enumerate(raw_notes):
+                    if not isinstance(rn, dict):
+                        continue
+                    raw_str = rn.get("string")
+                    if not isinstance(raw_str, int) or not (1 <= raw_str <= num_strings):
+                        continue
+                    # Guitar strings are monophonic per beat: drop duplicate notes on the same string
+                    if raw_str in seen_strings_in_beat:
+                        continue
+                    seen_strings_in_beat.add(raw_str)
+                    eff = NoteEffectIR()
+                    raw_fret = rn.get("fret")
+                    if raw_fret == "x":
+                        fret_val = 0
+                        eff.dead_note = True
+                    elif isinstance(raw_fret, int):
+                        if raw_fret < 0 or raw_fret > max_fret:
+                            warnings.append(
+                                f"Dropped out-of-range fret {raw_fret} (max_fret={max_fret}) on string {raw_str}."
+                            )
+                            continue
+                        fret_val = raw_fret
+                    else:
+                        # Hidden/null fret (e.g. tied continuation without printed number)
+                        fret_val = 0
+                        null_fret_notes.add((ev_idx, n_idx))
+
+                    for ef_tok in rn.get("effects") or []:
+                        if isinstance(ef_tok, str):
+                            _apply_note_effect_token(eff, ef_tok)
+
+                    if eff.dead_note:
+                        null_fret_notes.discard((ev_idx, n_idx))
+
+                    note_ir = NoteIR(string=raw_str, fret=fret_val, effects=eff, confidence=0.95)
+                    notes.append(note_ir)
+                    note_lookup[(ev_idx, n_idx)] = note_ir
+
+                beat = BeatIR(
+                    duration=dur,
+                    notes=notes,
+                    is_rest=(len(notes) == 0),
+                    start_tick_in_measure=start_tick,
+                    confidence=0.95,
+                )
+
+            for ev_eff in ev.get("effects") or []:
+                if isinstance(ev_eff, str):
+                    _apply_event_effect_token(beat, ev_eff, num_strings, include_chords=include_chords)
+
+            beats.append(beat)
+
+        # 3. Resolve local & cross-measure relations (tie, hammer, slide, pm, let)
+        raw_rels = obs.get("relations") if isinstance(obs.get("relations"), list) else []
+        next_open = _OpenSpanState()
+        incoming_tie_notes_b0: set[int] = set()  # note indices in beats[0] with start == "left" tie
+        local_tie_sources: dict[int, int] = {}  # dst ev_idx -> src ev_idx
+        meas_ticks_for_x = max(1, cur_ts.measure_ticks())
+
+        # Track which events originally had any printed integer fret (non-null, non-dead)
+        printed_int_evs: set[int] = set()
+        for (ev_i, n_i), n_obj in note_lookup.items():
+            if (ev_i, n_i) not in null_fret_notes and not n_obj.effects.dead_note:
+                printed_int_evs.add(ev_i)
+
+        has_measure_bend = (item.visual_bend is not None) or any(
+            bool(n.effects.bend) for b in beats for n in b.notes
+        )
+
+        def _beat_x_est(ev_i: int) -> float:
+            if 0 <= ev_i < len(beats) and beats[ev_i].start_tick_in_measure is not None:
+                return float(beats[ev_i].start_tick_in_measure) / float(meas_ticks_for_x)
+            return (ev_i + 0.5) / max(1, len(beats))
+
+        for rel in raw_rels:
+            if not isinstance(rel, dict):
+                continue
+            kind = rel.get("kind")
+            r_start = rel.get("start")
+            r_end = rel.get("end")
+
+            # Note-to-note relations: tie / hammer / sl / ss (plus unnamed curve arcs to hidden-fret ties)
+            is_curve_tie = kind is None and rel.get("shape") == "curve"
+            if kind in ("tie", "hammer", "sl", "ss") or is_curve_tie:
+                eff_note_kind = "tie" if is_curve_tie else kind
+                # Incoming cross-measure tie: start == "left", end == [v, ev_idx, note_idx]
+                if eff_note_kind == "tie" and r_start == "left" and isinstance(r_end, list) and len(r_end) == 3:
+                    v, ev_i, n_i = r_end
+                    if (v is None or v == primary_voice_id) and (ev_i, n_i) in note_lookup:
+                        target_note = note_lookup[(ev_i, n_i)]
+                        if ev_i == 0:
+                            incoming_tie_notes_b0.add(n_i)
+                        if (ev_i, n_i) in null_fret_notes and target_note.string in open_state.outgoing_ties_by_string:
+                            target_note.fret = open_state.outgoing_ties_by_string[target_note.string]
+                            target_note.tied = True
+                            target_note.effects.dead_note = False
+                            target_note.effects.ghost_note = False
+                        elif eff_note_kind == "tie" and not is_curve_tie:
+                            target_note.tied = True
+                            target_note.effects.dead_note = False
+                            target_note.effects.ghost_note = False
+                # Outgoing cross-measure tie: start == [v, ev_idx, note_idx], end == "right"
+                elif eff_note_kind == "tie" and r_end == "right" and isinstance(r_start, list) and len(r_start) == 3:
+                    v, ev_i, n_i = r_start
+                    if (v is None or v == primary_voice_id) and (ev_i, n_i) in note_lookup:
+                        src_note = note_lookup[(ev_i, n_i)]
+                        next_open.outgoing_ties_by_string[src_note.string] = src_note.fret
+                # Local note-to-note relation
+                elif isinstance(r_start, list) and len(r_start) == 3 and isinstance(r_end, list) and len(r_end) == 3:
+                    v1, e1, n1 = r_start
+                    v2, e2, n2 = r_end
+                    src = note_lookup.get((e1, n1)) if (v1 is None or v1 == primary_voice_id) else None
+                    dst = note_lookup.get((e2, n2)) if (v2 is None or v2 == primary_voice_id) else None
+                    if eff_note_kind == "tie" and dst is not None:
+                        # If VLM mis-indexed note_index in a chord tie (src.string != dst.string),
+                        # retarget dst to the note on src.string in beats[e2] (preferring null_fret_notes).
+                        if src is not None and src.string != dst.string:
+                            alt_match: tuple[int, NoteIR] | None = None
+                            for (lk_e, lk_n), lk_obj in note_lookup.items():
+                                if lk_e == e2 and lk_obj.string == src.string:
+                                    if (lk_e, lk_n) in null_fret_notes:
+                                        alt_match = (lk_n, lk_obj)
+                                        break
+                                    if alt_match is None:
+                                        alt_match = (lk_n, lk_obj)
+                            if alt_match is None:
+                                continue
+                            n2, dst = alt_match
+
+                        # Reject phantom or oblique-bend-cutoff ties from a pure hidden-fret beat into
+                        # a printed-fret beat (e.g. Bar 37/168/184 b4->b5, or Bar 6..24 bent S2 b1->b2):
+                        # in TAB notation, chained sustain ties target another hidden-fret beat, never a
+                        # freshly printed fret/chord beat.
+                        if e1 not in printed_int_evs and e2 in printed_int_evs:
+                            continue
+
+                        if (e2, n2) in null_fret_notes and src is not None:
+                            dst.fret = src.fret
+                            dst.tied = True
+                            dst.effects.dead_note = False
+                            dst.effects.ghost_note = False
+                            dst.effects.hammer = False
+                            if e2 > e1:
+                                local_tie_sources[e2] = e1
+                        elif not is_curve_tie:
+                            # Reject hallucinated local ties onto a printed-fret beat when
+                            # visual tie verifier sees no interior tie arc between e1 and e2
+                            # (e.g. Bar 58/164..167 parenthesized b0 -> printed b1).
+                            allow_printed_local_tie = True
+                            if e2 in printed_int_evs and item.visual_ties is not None:
+                                gap_x = 0.5 * (_beat_x_est(e1) + _beat_x_est(e2))
+                                allow_printed_local_tie = any(
+                                    abs(ax - gap_x) <= 0.14
+                                    for ax in item.visual_ties.interior_arc_x_ratios
+                                )
+                            if allow_printed_local_tie:
+                                dst.tied = True
+                                dst.effects.dead_note = False
+                                dst.effects.ghost_note = False
+                                dst.effects.hammer = False
+                                if e2 > e1:
+                                    local_tie_sources[e2] = e1
+                    elif eff_note_kind == "hammer" and src is not None:
+                        src.effects.hammer = True
+                    elif eff_note_kind in ("sl", "ss") and src is not None:
+                        src.effects.slide = True
+
+            # Span relations: pm (palm mute) / let (let ring)
+            elif kind in ("pm", "let") or (kind is None and (open_state.pm_active or open_state.let_ring_active)):
+                eff_kind = kind
+                if eff_kind is None:
+                    eff_kind = "pm" if open_state.pm_active else "let"
+
+                ev_from = 0
+                ev_to = len(beats) - 1
+                if isinstance(r_start, list) and len(r_start) >= 2 and isinstance(r_start[1], int):
+                    ev_from = max(0, r_start[1])
+                elif r_start == "left":
+                    ev_from = 0
+
+                if r_end == "right":
+                    ev_to = len(beats) - 1
+                    if eff_kind == "pm":
+                        next_open.pm_active = True
+                    elif eff_kind == "let":
+                        next_open.let_ring_active = True
+                elif r_end is None:
+                    ev_to = ev_from
+                elif isinstance(r_end, list) and len(r_end) >= 2 and isinstance(r_end[1], int):
+                    ev_to = min(len(beats) - 1, r_end[1])
+
+                for b_i in range(ev_from, min(len(beats), ev_to + 1)):
+                    for n in beats[b_i].notes:
+                        if eff_kind == "pm":
+                            n.effects.palm_mute = True
+                        elif eff_kind == "let":
+                            n.effects.let_ring = True
+
+        # Incoming cross-measure tie alignment: if beat 0 is a multi-string chord where EVERY note
+        # arrives via a cross-bar tie ("left") and the VLM slipped vertically by exactly +-1 string
+        # relative to the previous bar's outgoing tied chord (same count & matching frets), realign it.
+        if (
+            beats
+            and not beats[0].is_rest
+            and len(beats[0].notes) >= 2
+            and len(incoming_tie_notes_b0) == len(beats[0].notes)
+            and len(open_state.outgoing_ties_by_string) == len(beats[0].notes)
+        ):
+            cur_notes_sorted = sorted(beats[0].notes, key=lambda n: n.string)
+            prev_items = sorted(open_state.outgoing_ties_by_string.items())
+            cur_strs = [n.string for n in cur_notes_sorted]
+            prev_strs = [s for s, _ in prev_items]
+            deltas = {c - p for c, p in zip(cur_strs, prev_strs)}
+            if len(deltas) == 1 and next(iter(deltas)) in (-1, 1):
+                if all(n.fret == pf for n, (_, pf) in zip(cur_notes_sorted, prev_items)):
+                    for n, (ps, pf) in zip(cur_notes_sorted, prev_items):
+                        n.string = ps
+                        n.fret = pf
+                        n.tied = True
+                    # Keep outgoing ties consistent if this single-beat bar also ties forward
+                    if len(beats) == 1 and next_open.outgoing_ties_by_string:
+                        next_open.outgoing_ties_by_string = {ps: pf for ps, pf in prev_items}
+
+        # Visual stroke-arrow verification: reject hallucinated stroke_down / stroke_up effects
+        # when no vertical brush-stroke arrow exists in the crop (e.g. staccato+flag chords).
+        if item.visual_stroke_arrows is not None and beats:
+            for bi, b in enumerate(beats):
+                if b.stroke is not None:
+                    bx = _beat_x_est(bi)
+                    has_arrow = any(abs(ax - bx) <= 0.14 for ax in item.visual_stroke_arrows)
+                    if not has_arrow:
+                        b.stroke = None
+
+        # Beat-aligned visual X (dead-note) verification BEFORE hidden-fret tie propagation:
+        # Aligns OpenCV-verified 'X' glyphs to each beat's detected vertical note stem so
+        # (a) misread cutting-chord notes (e.g. Bar 27/29/31/33 b1 S4:11 -> X) flip to X,
+        # (b) dropped chord dead notes (e.g. Bar 78/112/186 S5:X, Bar 153 S4/S5 X) are restored,
+        # and subsequent hidden-fret & cross-bar ties inherit the complete chord cleanly!
+        if item.visual_glyphs is not None and beats:
+            x_map = item.visual_glyphs.x_ratios_by_string
+            stem_xs = item.visual_glyphs.stem_x_ratios
+            non_x_per_stem = item.visual_glyphs.non_x_strings_by_stem
+            if x_map and stem_xs:
+                non_rest_bis = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                bi_to_stem: dict[int, int] = {}
+                if len(stem_xs) == len(non_rest_bis):
+                    bi_to_stem = {bi: k for k, bi in enumerate(non_rest_bis)}
+                elif len(stem_xs) == len(beats):
+                    bi_to_stem = {bi: bi for bi in range(len(beats))}
+                elif len(stem_xs) >= 2 and non_rest_bis:
+                    # Fallback tick-interpolated mapping (e.g. Bar 184 where OCR read hidden stem as rest)
+                    ticks = [beats[bi].start_tick_in_measure for bi in non_rest_bis]
+                    if all(t is not None for t in ticks):
+                        t_vals = [int(t) for t in ticks if t is not None]
+                        t_min, t_max = min(t_vals), max(t_vals)
+                        t_span = max(1, t_max - t_min)
+                        used_stems: set[int] = set()
+                        for bi, tv in zip(non_rest_bis, t_vals):
+                            est_x = stem_xs[0] + (stem_xs[-1] - stem_xs[0]) * ((tv - t_min) / float(t_span))
+                            best_k = min(range(len(stem_xs)), key=lambda k: abs(stem_xs[k] - est_x))
+                            if best_k not in used_stems and abs(stem_xs[best_k] - est_x) <= 0.06:
+                                bi_to_stem[bi] = best_k
+                                used_stems.add(best_k)
+
+                if bi_to_stem:
+                    tol = min(0.04, 0.40 / max(2, len(stem_xs)))
+                    for s_idx, xrs in sorted(x_map.items()):
+                        if not (1 <= s_idx <= num_strings):
+                            continue
+                        for xr in xrs:
+                            best_bi = min(bi_to_stem, key=lambda bi: abs(stem_xs[bi_to_stem[bi]] - xr))
+                            stem_k = bi_to_stem[best_bi]
+                            if abs(stem_xs[stem_k] - xr) > tol:
+                                continue
+                            b = beats[best_bi]
+                            existing = next((n for n in b.notes if n.string == s_idx), None)
+                            if existing is not None:
+                                if existing.tied or existing.effects.dead_note:
+                                    continue
+                                # If solo beat had its real fret displaced by 1 string onto this 'X' string
+                                # (e.g. Bar 153 b0/b3 S5:5 read on S4), rescue fret onto ink-bearing neighbor!
+                                if (
+                                    len(b.notes) == 1
+                                    and existing.fret > 0
+                                    and stem_k < len(non_x_per_stem)
+                                ):
+                                    occ_neighbors = non_x_per_stem[stem_k]
+                                    for adj_s in (s_idx + 1, s_idx - 1):
+                                        if 1 <= adj_s <= num_strings and adj_s in occ_neighbors:
+                                            b.notes.append(
+                                                NoteIR(
+                                                    string=adj_s,
+                                                    fret=existing.fret,
+                                                    effects=existing.effects.model_copy(),
+                                                    confidence=0.85,
+                                                )
+                                            )
+                                            break
+                                existing.fret = 0
+                                existing.effects.dead_note = True
+                                existing.effects.slide = False
+                                existing.effects.hammer = False
+                                existing.effects.bend = None
+                                b.notes.sort(key=lambda n: n.string)
+                            else:
+                                # Restore dropped dead note (or convert misread rest beat with stem into X)
+                                if b.is_rest and len(stem_xs) != len(beats):
+                                    continue
+                                b.is_rest = False
+                                b.notes.append(
+                                    NoteIR(
+                                        string=s_idx,
+                                        fret=0,
+                                        effects=NoteEffectIR(dead_note=True),
+                                        confidence=0.90,
+                                    )
+                                )
+                                b.notes.sort(key=lambda n: n.string)
+
+        def _is_unresolved_null_note(ev_idx: int, n_obj: NoteIR) -> bool:
+            if n_obj.tied or n_obj.effects.dead_note:
+                return False
+            return any(
+                note_lookup.get((lk_e, lk_n)) is n_obj
+                for lk_e, lk_n in null_fret_notes
+                if lk_e == ev_idx
+            )
+
+        # Full-chord in-measure hidden-fret tie propagation: when score_ocr stops emitting tie
+        # relations after 4 strings on a 5–6 string chord (e.g. Bar 37/70/168 b3->b4 or Bar 175
+        # b0->b1->b2), propagate ALL valid strings from the source beat onto the pure hidden-fret
+        # beat (excluding unresolved null-fret notes in the source beat).
+        for e2, e1 in sorted(local_tie_sources.items()):
+            if (
+                0 <= e1 < e2 < len(beats)
+                and e2 not in printed_int_evs
+                and not beats[e1].is_rest
+                and beats[e1].notes
+            ):
+                valid_src_notes = [
+                    src_n for src_n in beats[e1].notes if not _is_unresolved_null_note(e1, src_n)
+                ]
+                if not valid_src_notes:
+                    continue
+                beats[e2].notes = [
+                    NoteIR(
+                        string=src_n.string,
+                        fret=src_n.fret,
+                        tied=True,
+                        effects=NoteEffectIR(),
+                        confidence=0.95,
+                    )
+                    for src_n in sorted(valid_src_notes, key=lambda n: n.string)
+                ]
+                beats[e2].is_rest = False
+                for key in [k for k in null_fret_notes if k[0] == e2]:
+                    null_fret_notes.discard(key)
+
+        # Visual-arc same-string null-fret tie recovery: when score_ocr emits a pure hidden-fret
+        # beat (all notes have fret=None, e.g. Bar 6..24 b3 or Bar 184 b4) without explicit tie
+        # relations (or misreads the tie arc as 'hammer'), resolve each null-fret note matching the
+        # immediately preceding beat's string whenever OpenCV confirms an interior tie arc in the gap!
+        if item.visual_ties is not None and item.visual_ties.interior_arc_x_ratios and len(beats) >= 2:
+            stem_x_for_bi: dict[int, float] = {}
+            if item.visual_glyphs is not None and item.visual_glyphs.stem_x_ratios:
+                sxs = item.visual_glyphs.stem_x_ratios
+                nrb = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                if len(sxs) == len(nrb):
+                    stem_x_for_bi = {bi: sxs[k] for k, bi in enumerate(nrb)}
+                elif len(sxs) == len(beats):
+                    stem_x_for_bi = {bi: sxs[bi] for bi in range(len(beats))}
+            for ev_i in range(1, len(beats)):
+                if ev_i in printed_int_evs:
+                    continue
+                prev_b = beats[ev_i - 1]
+                cur_b = beats[ev_i]
+                if prev_b.is_rest or not prev_b.notes or cur_b.is_rest or not cur_b.notes:
+                    continue
+                unres_keys = [
+                    (ev_i, n_i)
+                    for (e_k, n_i) in null_fret_notes
+                    if e_k == ev_i
+                    and (ev_i, n_i) in note_lookup
+                    and not note_lookup[(ev_i, n_i)].tied
+                    and not note_lookup[(ev_i, n_i)].effects.dead_note
+                ]
+                if not unres_keys:
+                    continue
+                x1 = stem_x_for_bi.get(ev_i - 1, _beat_x_est(ev_i - 1))
+                x2 = stem_x_for_bi.get(ev_i, _beat_x_est(ev_i))
+                mid_x = 0.5 * (x1 + x2)
+                has_arc = any(
+                    abs(ax - mid_x) <= 0.14 or (x1 - 0.03 <= ax <= x2 + 0.06)
+                    for ax in item.visual_ties.interior_arc_x_ratios
+                )
+                if not has_arc:
+                    continue
+                # Only match strings that ACTUALLY survive in prev_b (excluding unresolved null notes in prev_b!)
+                prev_valid_by_str = {
+                    n.string: n
+                    for n_idx_p, n in enumerate(prev_b.notes)
+                    if not (
+                        any(
+                            note_lookup.get((ev_i - 1, lk_n)) is n
+                            and (ev_i - 1, lk_n) in null_fret_notes
+                            and not n.tied
+                            and not n.effects.dead_note
+                            for lk_e, lk_n in null_fret_notes
+                            if lk_e == ev_i - 1
+                        )
+                    )
+                }
+                for key in unres_keys:
+                    n_obj = note_lookup[key]
+                    if n_obj.string in prev_valid_by_str:
+                        src_p = prev_valid_by_str[n_obj.string]
+                        n_obj.fret = src_p.fret
+                        n_obj.tied = True
+                        n_obj.effects.dead_note = False
+                        n_obj.effects.ghost_note = False
+                        n_obj.effects.hammer = False
+                        null_fret_notes.discard(key)
+
+        # Handle unresolved null-fret notes WITHOUT inventing phantom ties:
+        # - Only explicit tie relations above set tied=True.
+        # - If a null-fret note sits inside a dead-note ('X') cutting chord, treat it as 'X' (dead_note)!
+        # - Otherwise remove the unreadable null-fret ghost note cleanly.
+        for ev_i, n_i in sorted(null_fret_notes):
+            note_ir = note_lookup.get((ev_i, n_i))
+            if note_ir is None or note_ir.tied or note_ir.effects.dead_note:
+                continue
+            beat = beats[ev_i]
+            dead_mates = sum(1 for n in beat.notes if n is not note_ir and n.effects.dead_note)
+            if dead_mates >= 2:
+                note_ir.effects.dead_note = True
+                note_ir.fret = 0
+            else:
+                if note_ir in beat.notes:
+                    beat.notes.remove(note_ir)
+                if not beat.notes:
+                    beat.is_rest = True
+
+        # Ink-verified in-measure chord completion (runs AFTER null_fret_notes cleanup so any
+        # unreadable null-fret chord string like Bar 83 b5 S6:None is cleanly restored from its
+        # identical-chord neighbor whenever OpenCV visually confirms digit ink on that string!):
+        if item.visual_glyphs is not None and len(beats) >= 2:
+            stem_xs_ink = item.visual_glyphs.stem_x_ratios
+            non_x_ink = item.visual_glyphs.non_x_strings_by_stem
+            if stem_xs_ink and non_x_ink:
+                non_rest_bis_ink = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                ink_bi_to_stem: dict[int, int] = {}
+                if len(stem_xs_ink) == len(non_rest_bis_ink):
+                    ink_bi_to_stem = {bi: k for k, bi in enumerate(non_rest_bis_ink)}
+                elif len(stem_xs_ink) == len(beats):
+                    ink_bi_to_stem = {bi: bi for bi in range(len(beats))}
+                for bi, stem_k in sorted(ink_bi_to_stem.items()):
+                    b = beats[bi]
+                    if b.is_rest or len(b.notes) < 2 or all(n.tied for n in b.notes):
+                        continue
+                    if stem_k >= len(non_x_ink):
+                        continue
+                    ink_strs = non_x_ink[stem_k]
+                    if not ink_strs:
+                        continue
+                    cur_map = {n.string: (n.fret, n.effects.dead_note) for n in b.notes}
+                    neighbor_bis: list[int] = []
+                    for step in (1, -1):
+                        j = bi + step
+                        while 0 <= j < len(beats) and (beats[j].is_rest or not beats[j].notes):
+                            j += step
+                        if 0 <= j < len(beats):
+                            neighbor_bis.append(j)
+                    for nb_bi in neighbor_bis:
+                        nb = beats[nb_bi]
+                        if len(nb.notes) <= len(b.notes) or all(n.tied for n in nb.notes):
+                            continue
+                        nb_map = {n.string: (n.fret, n.effects.dead_note) for n in nb.notes}
+                        if all(nb_map.get(s) == val for s, val in cur_map.items()):
+                            added_ink = False
+                            for nb_n in nb.notes:
+                                if (
+                                    nb_n.string not in cur_map
+                                    and not nb_n.effects.dead_note
+                                    and nb_n.string in ink_strs
+                                ):
+                                    b.notes.append(
+                                        NoteIR(
+                                            string=nb_n.string,
+                                            fret=nb_n.fret,
+                                            effects=NoteEffectIR(),
+                                            confidence=0.90,
+                                        )
+                                    )
+                                    cur_map[nb_n.string] = (nb_n.fret, False)
+                                    added_ink = True
+                            if added_ink:
+                                b.notes.sort(key=lambda n: n.string)
+                            break
+
+        # Visual X-vs-0 dead-note correction: when score_ocr reads an oval-wrapped or parenthesized
+        # dead-note 'X' / '(X)' as open-string fret 0 (or omits it on a single-beat whole-note bar),
+        # restore dead_note=True whenever the crop has unmistakable 'X' glyph(s) and zero '0' glyphs.
+        if item.visual_glyphs is not None:
+            x_map = item.visual_glyphs.x_ratios_by_string
+            z_map = item.visual_glyphs.zero_ratios_by_string
+            for b in beats:
+                for n in b.notes:
+                    if (
+                        n.fret == 0
+                        and not n.tied
+                        and not n.effects.dead_note
+                        and x_map.get(n.string)
+                        and not z_map.get(n.string)
+                    ):
+                        n.effects.dead_note = True
+            if len(beats) == 1 and not beats[0].is_rest and beats[0].notes:
+                present_strings = {n.string for n in beats[0].notes}
+                added = False
+                for s_idx, x_list in sorted(x_map.items()):
+                    if (
+                        1 <= s_idx <= num_strings
+                        and len(x_list) == 1
+                        and not z_map.get(s_idx)
+                        and s_idx not in present_strings
+                    ):
+                        beats[0].notes.append(
+                            NoteIR(
+                                string=s_idx,
+                                fret=0,
+                                effects=NoteEffectIR(dead_note=True),
+                                confidence=0.90,
+                            )
+                        )
+                        added = True
+                if added:
+                    beats[0].notes.sort(key=lambda n: n.string)
+
+        # Cross-measure full-chord incoming tie verification & completion:
+        # Combine visual right-barline arcs from the previous measure with visual left-barline arcs
+        # of this measure so all 5–6 strings of parenthesized chord ties (including '(X)') are tied
+        # cleanly (prioritizing tie over dead_note/ghost_note per TuxGuitar 2.0 rules).
+        visual_cross_strings = open_state.right_tie_strings | (
+            item.visual_ties.left_tie_strings if item.visual_ties is not None else frozenset()
+        )
+        if beats and not beats[0].is_rest and beats[0].notes and open_state.last_beat_notes_by_string:
+            if visual_cross_strings:
+                for n in beats[0].notes:
+                    if n.string in visual_cross_strings and n.string in open_state.last_beat_notes_by_string:
+                        prev_fret, prev_dead = open_state.last_beat_notes_by_string[n.string]
+                        if (n.effects.dead_note and (prev_dead or prev_fret == 0)) or (
+                            not n.effects.dead_note and n.fret == prev_fret
+                        ):
+                            n.fret = prev_fret
+                            n.tied = True
+                            n.effects.dead_note = False
+                            n.effects.ghost_note = False
+                # Back-fill: if >=2 notes on beat 0 are visually tied from prev bar's last beat,
+                # and another note on beat 0 ALSO has a visual cross-bar tie arc on its string but
+                # was dropped by OCR on prev bar's last beat (e.g. Bar 69/167 b7 missing S5:6),
+                # restore it on prev bar's last beat so the full 6-string chord ties cleanly!
+                if (
+                    track_measures
+                    and track_measures[-1].beats
+                    and not track_measures[-1].beats[-1].is_rest
+                    and sum(1 for n in beats[0].notes if n.tied) >= 2
+                ):
+                    prev_last_beat = track_measures[-1].beats[-1]
+                    prev_strs = {pn.string for pn in prev_last_beat.notes}
+                    backfilled = False
+                    for n in beats[0].notes:
+                        if (
+                            n.string in visual_cross_strings
+                            and n.string not in prev_strs
+                        ):
+                            prev_last_beat.notes.append(
+                                NoteIR(
+                                    string=n.string,
+                                    fret=0 if n.effects.dead_note else n.fret,
+                                    effects=NoteEffectIR(dead_note=n.effects.dead_note),
+                                    confidence=0.90,
+                                )
+                            )
+                            prev_strs.add(n.string)
+                            n.fret = 0 if n.effects.dead_note else n.fret
+                            n.tied = True
+                            n.effects.dead_note = False
+                            n.effects.ghost_note = False
+                            backfilled = True
+                    if backfilled:
+                        prev_last_beat.notes.sort(key=lambda pn: pn.string)
+                # If beat 0 is a pure incoming tied chord, restore any visually tied string dropped by OCR
+                if all(n.tied for n in beats[0].notes):
+                    cur_b0_strings = {n.string for n in beats[0].notes}
+                    restored = False
+                    for s_idx in sorted(visual_cross_strings):
+                        if (
+                            1 <= s_idx <= num_strings
+                            and s_idx not in cur_b0_strings
+                            and s_idx in open_state.last_beat_notes_by_string
+                        ):
+                            prev_fret, _ = open_state.last_beat_notes_by_string[s_idx]
+                            beats[0].notes.append(
+                                NoteIR(
+                                    string=s_idx,
+                                    fret=prev_fret,
+                                    tied=True,
+                                    effects=NoteEffectIR(),
+                                    confidence=0.90,
+                                )
+                            )
+                            restored = True
+                    if restored:
+                        beats[0].notes.sort(key=lambda n: n.string)
+            elif item.visual_ties is None and len(incoming_tie_notes_b0) >= 2:
+                # No-image fallback: complete partial multi-string cross-measure ties from OCR
+                for n in beats[0].notes:
+                    if n.string in open_state.last_beat_notes_by_string:
+                        prev_fret, prev_dead = open_state.last_beat_notes_by_string[n.string]
+                        if (n.effects.dead_note and (prev_dead or prev_fret == 0)) or (
+                            not n.effects.dead_note and n.fret == prev_fret
+                        ):
+                            n.fret = prev_fret
+                            n.tied = True
+                            n.effects.dead_note = False
+                            n.effects.ghost_note = False
+
+        # Visual tremolo-picking (// or ///) fallback: attach tremolo_picking (16 or 32) onto the
+        # matching beat and remove any hallucinated chord note on the string occluded by the slashes.
+        if item.visual_tremolos and beats:
+            meas_ticks = max(1, cur_ts.measure_ticks())
+            for trem in item.visual_tremolos:
+                # Candidate non-rest beats (preferring beats with at least one non-tied origin note)
+                origin_cands = [
+                    (bi, b)
+                    for bi, b in enumerate(beats)
+                    if not b.is_rest and b.notes and any(not n.tied for n in b.notes)
+                ]
+                if not origin_cands:
+                    origin_cands = [
+                        (bi, b) for bi, b in enumerate(beats) if not b.is_rest and b.notes
+                    ]
+                if not origin_cands:
+                    continue
+
+                def _beat_x_dist(pair: tuple[int, BeatIR]) -> float:
+                    bi, b = pair
+                    if b.start_tick_in_measure is not None:
+                        est_x = float(b.start_tick_in_measure) / float(meas_ticks)
+                    else:
+                        est_x = (bi + 0.5) / max(1, len(beats))
+                    return abs(est_x - trem.stem_x_ratio)
+
+                target_bi, target_beat = min(origin_cands, key=_beat_x_dist)
+
+                # If the // slashes sit directly on a string line and score_ocr hallucinated a duplicate
+                # bottom chord note on that occluded string, strip it and align any immediate tied beat.
+                occ = trem.occupied_string
+                if occ is not None and len(target_beat.notes) >= 2:
+                    by_str = {n.string: n for n in target_beat.notes}
+                    if (
+                        occ in by_str
+                        and occ == max(by_str)
+                        and (occ - 1) in by_str
+                        and by_str[occ].fret == by_str[occ - 1].fret
+                    ):
+                        real_fret = by_str[occ - 1].fret
+                        target_beat.notes = [n for n in target_beat.notes if n.string != occ]
+                        # Also repair immediate tied continuation beat if it copied string `occ`
+                        if target_bi + 1 < len(beats):
+                            nxt_b = beats[target_bi + 1]
+                            nxt_strs = {n.string for n in nxt_b.notes}
+                            if occ in nxt_strs:
+                                if (occ - 1) not in nxt_strs:
+                                    for n in nxt_b.notes:
+                                        if n.string == occ and n.tied:
+                                            n.string = occ - 1
+                                            n.fret = real_fret
+                                else:
+                                    nxt_b.notes = [
+                                        n for n in nxt_b.notes if not (n.string == occ and n.tied)
+                                    ]
+                                if occ in next_open.outgoing_ties_by_string:
+                                    next_open.outgoing_ties_by_string.pop(occ, None)
+                                    next_open.outgoing_ties_by_string[occ - 1] = real_fret
+
+                for n in target_beat.notes:
+                    if n.effects.tremolo_picking is None:
+                        n.effects.tremolo_picking = trem.tremolo_duration
+
+        # Visual bend-arrow fallback: attach clean TuxGuitar single-note bend onto the first
+        # origin note lying to the left of the bend arrowhead tip (since wide Guitar Pro bend
+        # curves cross string 1 well to the right of their origin fret).
+        if item.visual_bend is not None and beats:
+            already_has_bend = any(bool(n.effects.bend) for b in beats for n in b.notes)
+            if not already_has_bend:
+                tip_x = item.visual_bend.tip_x_ratio
+                bend_stem_x: dict[int, float] = {}
+                if item.visual_glyphs is not None and item.visual_glyphs.stem_x_ratios:
+                    b_sxs = item.visual_glyphs.stem_x_ratios
+                    b_nrb = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                    if len(b_sxs) == len(b_nrb):
+                        bend_stem_x = {bi: b_sxs[k] for k, bi in enumerate(b_nrb)}
+                    elif len(b_sxs) == len(beats):
+                        bend_stem_x = {bi: b_sxs[bi] for bi in range(len(beats))}
+                cand_beats = [
+                    (bi, b)
+                    for bi, b in enumerate(beats)
+                    if not b.is_rest
+                    and bend_stem_x.get(bi, _beat_x_est(bi)) <= tip_x + 0.05
+                    and any(not n.effects.dead_note and not n.tied for n in b.notes)
+                ]
+                if not cand_beats:
+                    cand_beats = [
+                        (bi, b)
+                        for bi, b in enumerate(beats)
+                        if not b.is_rest and any(not n.effects.dead_note for n in b.notes)
+                    ]
+                if cand_beats:
+                    _, target_b = cand_beats[0]
+                    origin_note = next(
+                        (n for n in target_b.notes if not n.effects.dead_note and not n.tied),
+                        None,
+                    ) or next((n for n in target_b.notes if not n.effects.dead_note), None)
+                    if origin_note is not None:
+                        qt = item.visual_bend.quarter_tones
+                        origin_note.effects.bend = [
+                            BendPointIR(position=0, value=0),
+                            BendPointIR(position=6, value=qt),
+                            BendPointIR(position=12, value=qt),
+                        ]
+                        # Clear spurious 'hammer' if score_ocr mistook the bend curve on a single-note bar
+                        non_tied_notes = [
+                            n for b in beats for n in b.notes if not n.tied and not n.effects.dead_note
+                        ]
+                        if origin_note.effects.hammer and len(non_tied_notes) <= 2:
+                            origin_note.effects.hammer = False
+
+        # General visual-timeline rhythm & beat-count reconciler:
+        # When BOTH measure duration != exact time-signature length AND OCR stemmed-beat count !=
+        # OpenCV stem count, reconcile using visual stems + rests BEFORE validator blindly shrinks/pads!
+        # Any auto-corrected measure records a warning so review.html / low_confidence_report flag it.
+        if item.visual_glyphs is not None and item.visual_glyphs.stem_x_ratios and beats:
+            m_len_precise = cur_ts.numerator * (WHOLE_PRECISE_DURATION // cur_ts.denominator)
+            cur_precise = sum(duration_to_precise(b.duration) for b in beats)
+            ocr_stemmed_bis = [
+                bi for bi, b in enumerate(beats) if not b.is_rest and b.notes and b.duration.value != 1
+            ]
+            n_vis_stems = len(item.visual_glyphs.stem_x_ratios)
+
+            def _beat_sig(b: BeatIR) -> tuple[Any, ...]:
+                if b.is_rest or not b.notes:
+                    return ("R", b.duration.value, b.duration.dotted, b.duration.double_dotted)
+                return (
+                    "S",
+                    b.duration.value,
+                    b.duration.dotted,
+                    b.duration.double_dotted,
+                    tuple((n.string, n.fret, n.effects.dead_note) for n in b.notes),
+                )
+
+            if cur_precise > m_len_precise and len(ocr_stemmed_bis) - n_vis_stems == 1:
+                excess = cur_precise - m_len_precise
+                dropped_slice: tuple[int, int] | None = None
+                # 1. Look for a repeated 2-beat (R, S) or (S, R) pair whose exact length == excess
+                for i in range(len(beats) - 1):
+                    pair = beats[i : i + 2]
+                    pair_stemmed = sum(
+                        1 for b in pair if not b.is_rest and b.notes and b.duration.value != 1
+                    )
+                    if pair_stemmed != 1:
+                        continue
+                    if sum(duration_to_precise(b.duration) for b in pair) != excess:
+                        continue
+                    sig_pair = (_beat_sig(pair[0]), _beat_sig(pair[1]))
+                    prev_match = (
+                        i >= 2 and (_beat_sig(beats[i - 2]), _beat_sig(beats[i - 1])) == sig_pair
+                    )
+                    next_match = (
+                        i + 3 < len(beats)
+                        and (_beat_sig(beats[i + 2]), _beat_sig(beats[i + 3])) == sig_pair
+                    )
+                    if prev_match or next_match:
+                        dropped_slice = (i, i + 2)
+                        break
+                # 2. Fallback: single repeated note beat whose exact length == excess
+                if dropped_slice is None:
+                    for i in ocr_stemmed_bis:
+                        if duration_to_precise(beats[i].duration) != excess:
+                            continue
+                        sig_i = _beat_sig(beats[i])
+                        prev_match = i >= 1 and _beat_sig(beats[i - 1]) == sig_i
+                        next_match = i + 1 < len(beats) and _beat_sig(beats[i + 1]) == sig_i
+                        if prev_match or next_match:
+                            dropped_slice = (i, i + 1)
+                            break
+                if dropped_slice is not None:
+                    a, b_end = dropped_slice
+                    del beats[a:b_end]
+                    warnings.append(
+                        f"Auto-corrected excess OCR beat using visual stem count "
+                        f"({len(ocr_stemmed_bis)} -> {n_vis_stems})."
+                    )
+            elif cur_precise < m_len_precise and n_vis_stems - len(ocr_stemmed_bis) == 1:
+                gap = m_len_precise - cur_precise
+                gap_parts = decompose_precise_duration(gap)
+                if len(gap_parts) == 1 and sum(duration_to_precise(d) for d in gap_parts) == gap:
+                    vis_events = sorted(
+                        [("S", x) for x in item.visual_glyphs.stem_x_ratios]
+                        + [("R", x) for x in item.visual_glyphs.rest_x_ratios],
+                        key=lambda t: t[1],
+                    )
+                    vis_types = [t for t, _ in vis_events]
+                    ocr_types = ["R" if (b.is_rest or not b.notes) else "S" for b in beats]
+                    ins_idx: int | None = None
+                    if len(vis_types) == len(ocr_types) + 1:
+                        valid_cands = [
+                            cand_i
+                            for cand_i in range(len(ocr_types) + 1)
+                            if ocr_types[:cand_i] + ["S"] + ocr_types[cand_i:] == vis_types
+                        ]
+                        if len(valid_cands) == 1:
+                            ins_idx = valid_cands[0]
+                        elif len(valid_cands) > 1:
+                            # Disambiguate ties (e.g. 'S' before vs after an existing 'S') using
+                            # visual X spacing vs cumulative musical time + incoming-tie protection.
+                            vis_xs = [x for _, x in vis_events]
+                            vx_span = max(1e-6, vis_xs[-1] - vis_xs[0])
+                            x_norm = [(x - vis_xs[0]) / vx_span for x in vis_xs]
+                            b0_is_tied = bool(beats and not beats[0].is_rest and any(n.tied for n in beats[0].notes))
+                            gap_p = duration_to_precise(gap_parts[0])
+                            orig_ps = [duration_to_precise(b.duration) for b in beats]
+
+                            def _cand_cost(ci: int) -> tuple[int, float]:
+                                tie_pen = 1 if (ci == 0 and b0_is_tied) else 0
+                                ps = orig_ps[:ci] + [gap_p] + orig_ps[ci:]
+                                cum = 0
+                                starts: list[int] = []
+                                for p_val in ps:
+                                    starts.append(cum)
+                                    cum += p_val
+                                t_span = max(1, starts[-1])
+                                err = sum(
+                                    ((st / float(t_span)) - xn) ** 2
+                                    for st, xn in zip(starts, x_norm)
+                                )
+                                return (tie_pen, err)
+
+                            ins_idx = min(valid_cands, key=_cand_cost)
+                    if ins_idx is not None:
+                        # Borrow chord notes from nearest non-rest, non-tied neighbor beat
+                        donor: BeatIR | None = None
+                        for dist in range(0, len(beats)):
+                            for idx_c in (ins_idx + dist, ins_idx - 1 - dist):
+                                if 0 <= idx_c < len(beats):
+                                    cand_b = beats[idx_c]
+                                    if (
+                                        not cand_b.is_rest
+                                        and cand_b.notes
+                                        and any(not n.tied for n in cand_b.notes)
+                                    ):
+                                        donor = cand_b
+                                        break
+                            if donor is not None:
+                                break
+                        if donor is not None:
+                            cloned_notes = [n.model_copy(deep=True) for n in donor.notes]
+                            for cn in cloned_notes:
+                                cn.tied = False
+                            beats.insert(
+                                ins_idx,
+                                BeatIR(
+                                    duration=gap_parts[0],
+                                    notes=cloned_notes,
+                                    is_rest=False,
+                                    confidence=0.80,
+                                ),
+                            )
+                            warnings.append(
+                                f"Auto-corrected missing OCR beat using visual stem/rest timeline "
+                                f"({len(ocr_stemmed_bis)} -> {n_vis_stems})."
+                            )
+
+        # Record any outgoing tie and last-beat note state for the next measure
+        if beats and not beats[-1].is_rest and beats[-1].notes:
+            next_open.last_beat_notes_by_string = {
+                n.string: (n.fret, n.effects.dead_note) for n in beats[-1].notes
+            }
+            if not next_open.outgoing_ties_by_string:
+                for n in beats[-1].notes:
+                    next_open.outgoing_ties_by_string[n.string] = n.fret
+        if item.visual_ties is not None:
+            next_open.right_tie_strings = item.visual_ties.right_tie_strings
+        open_state = next_open
+
+        conf = 0.95 if (beats and not warnings) else 0.40
+        headers.append(
+            MeasureHeaderIR(
+                number=bar_idx + 1,
+                time_signature=cur_ts.model_copy(),
+                tempo=TempoIR(bpm=round(bpm)),
+                source_start_sec=item.source_start_sec,
+                source_end_sec=item.source_end_sec,
+                confidence=conf,
+                warnings=warnings,
+            )
+        )
+        track_measures.append(
+            TrackMeasureIR(
+                clef="treble",
+                key_signature=cur_key,
+                beats=beats,
+                confidence=conf,
+                source_timestamp_sec=item.source_start_sec,
+                warnings=warnings,
+            )
+        )
+
+    score = ScoreIR(
+        metadata=metadata,
+        channels=[ChannelIR(id=1, bank=0, program=29, name="Overdriven Guitar")],
+        measure_headers=headers,
+        tracks=[
+            TrackIR(
+                name="Guitar",
+                channel_id=1,
+                strings=list(tuning_midi),
+                max_fret=max_fret,
+                measures=track_measures,
+            )
+        ],
+    )
+    return sanitize_score_for_tuxguitar(score)

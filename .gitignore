@@ -1,0 +1,35 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated song outputs & debug artifacts
+out_song/
+out_song2/
+out_*/
+/debug/
+*.tg
+score_ir.json
+sync_points.json
+
+# Media & model binaries
+*.mp4
+*.mkv
+*.webm
+*.wav
+*.mp3
+*.onnx
+*.gguf
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
