@@ -71,7 +71,7 @@ winget install --id astral-sh.uv -e
 ### 2. リポジトリの取得と依存パッケージのインストール
 
 ```powershell
-git clone https://github.com/hechiMa456/YouTubeTAB_to_TuxGuitar.git video-to-tg
+git clone https://github.com/hechiMa456/YTTAB_to_TuxGuitar.git video-to-tg
 cd video-to-tg
 uv sync --extra dev
 ```
