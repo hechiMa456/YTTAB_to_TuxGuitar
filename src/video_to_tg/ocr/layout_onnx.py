@@ -399,3 +399,154 @@ def crop_measure_for_ocr(
     if p95 > 180 and p95 < 252:
         gray = np.clip(gray.astype(np.float32) * (255.0 / p95), 0, 255).astype(np.uint8)
     return cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+
+
+@dataclass(frozen=True)
+class SystemMeasureSpan:
+    """One synchronized horizontal measure interval [x0, x1] shared across all tracks in a system."""
+
+    x0: int
+    x1: int
+    left_bar_width: int = 1
+    right_bar_width: int = 1
+
+    @property
+    def width(self) -> int:
+        return max(1, self.x1 - self.x0)
+
+    @property
+    def x_center(self) -> float:
+        return 0.5 * (self.x0 + self.x1)
+
+
+def detect_system_measure_spans(
+    roi_bgr: np.ndarray,
+    tab_y_bands_in_roi: list[tuple[int, int]],
+    notation_y_bands_in_roi: list[tuple[int, int]] | None = None,
+    is_dark_theme: bool = False,
+) -> list[SystemMeasureSpan]:
+    """Detect exact vertical system barlines shared across all staves in a multi-track / both-mode page.
+
+    Merges adjacent double/repeat barline strokes (gap <= 18px), excludes right-edge scrollbars,
+    and merges ultra-narrow pre-repeat time-signature boxes (e.g. a 4/4 printed immediately before
+    a ``|:`` repeat-open barline) into the measure they introduce.
+    """
+    h, w = roi_bgr.shape[:2]
+    if h < 40 or w < 100 or not tab_y_bands_in_roi:
+        return []
+
+    gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+    if is_dark_theme:
+        gray = 255 - gray
+    bg = float(np.percentile(gray, 90))
+    dark_ink = (bg - gray.astype(np.float32)) > 75.0
+
+    # A system barline spans >= 82% of EVERY TAB staff height (and notation staves if only 1 track)
+    bands = list(tab_y_bands_in_roi)
+    if len(bands) == 1 and notation_y_bands_in_roi:
+        bands.extend(notation_y_bands_in_roi)
+
+    is_bar_col = np.ones(w, dtype=bool)
+    for y0, y1 in bands:
+        ya = max(0, min(h - 1, y0))
+        yb = max(ya + 5, min(h, y1 + 1))
+        col_cov = dark_ink[ya:yb, :].mean(axis=0)
+        is_bar_col &= col_cov >= 0.82
+
+    cols = np.where(is_bar_col)[0]
+    if len(cols) == 0:
+        return []
+
+    # Group contiguous / double-barline / repeat-barline columns (gap <= 18px)
+    groups: list[tuple[int, int]] = []
+    g_start = int(cols[0])
+    g_end = g_start
+    for c in cols[1:]:
+        ci = int(c)
+        if ci <= g_end + 18:
+            g_end = ci
+        else:
+            groups.append((g_start, g_end))
+            g_start = ci
+            g_end = ci
+    groups.append((g_start, g_end))
+
+    # Drop extreme right-edge UI scrollbars (within 15px of right border)
+    barlines: list[tuple[int, int]] = []
+    for a, b in groups:
+        cx = (a + b) // 2
+        bw = b - a + 1
+        if cx >= w - 15:
+            continue
+        # Reject abnormally wide solid blocks (e.g. non-score graphic borders > 26px)
+        if bw > 26:
+            continue
+        barlines.append((cx, bw))
+
+    if len(barlines) < 2:
+        return []
+
+    # Build initial raw spans between consecutive system barlines
+    raw_spans: list[SystemMeasureSpan] = []
+    for (x0, w0), (x1, w1) in zip(barlines[:-1], barlines[1:]):
+        if x1 - x0 < 20:
+            continue
+        raw_spans.append(SystemMeasureSpan(x0=x0, x1=x1, left_bar_width=w0, right_bar_width=w1))
+
+    if not raw_spans:
+        return []
+
+    # Merge ultra-narrow pre-repeat time-signature sliver (e.g. "| 4/4 |:") into the following measure
+    merged: list[SystemMeasureSpan] = []
+    i = 0
+    while i < len(raw_spans):
+        cur = raw_spans[i]
+        if (
+            cur.width < 75
+            and cur.right_bar_width >= 6
+            and i + 1 < len(raw_spans)
+        ):
+            nxt = raw_spans[i + 1]
+            merged.append(
+                SystemMeasureSpan(
+                    x0=cur.x0,
+                    x1=nxt.x1,
+                    left_bar_width=cur.left_bar_width,
+                    right_bar_width=nxt.right_bar_width,
+                )
+            )
+            i += 2
+            continue
+        # Also drop tiny stray slivers (< 50px) that are not valid musical bars
+        if cur.width < 50:
+            i += 1
+            continue
+        merged.append(cur)
+        i += 1
+
+    return merged
+
+
+def crop_track_measure_for_ocr(
+    roi_bgr: np.ndarray,
+    x0: int,
+    x1: int,
+    track_y0: int,
+    track_y1: int,
+    is_dark_theme: bool = False,
+) -> np.ndarray:
+    """Crop one track's synchronized measure rectangle into a clean white-background RGB array."""
+    h, w = roi_bgr.shape[:2]
+    px = 10
+    cx0 = max(0, _round_even(x0 - px))
+    cx1 = min(w, _round_even(x1 + px))
+    cy0 = max(0, _round_even(track_y0))
+    cy1 = min(h, _round_even(track_y1))
+    crop_bgr = roi_bgr[cy0:cy1, cx0:cx1]
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    if is_dark_theme:
+        gray = 255 - gray
+    p95 = float(np.percentile(gray, 95))
+    if 180 < p95 < 252:
+        gray = np.clip(gray.astype(np.float32) * (255.0 / p95), 0, 255).astype(np.uint8)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)

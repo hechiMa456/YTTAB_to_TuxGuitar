@@ -98,15 +98,18 @@ class VideoReader:
 
             idx = start_frame
             while idx <= end_frame:
-                ok, frame = cap.read()
-                if not ok:
-                    break
                 if (idx - start_frame) % step == 0:
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
                     ts = idx / fps
                     if roi is not None:
                         x, y, w, h = roi
                         frame = frame[y : y + h, x : x + w].copy()
                     yield ts, frame
+                else:
+                    if not cap.grab():
+                        break
                 idx += 1
         finally:
             cap.release()

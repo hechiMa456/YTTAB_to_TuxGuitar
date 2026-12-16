@@ -40,6 +40,7 @@ from video_to_tg.ir.schema import (
     TrillIR,
 )
 from video_to_tg.ocr.bend_detector import DetectedVisualBend
+from video_to_tg.ocr.multi_rest import BothModeVisualFeatures
 from video_to_tg.ocr.symbol_helpers import (
     DetectedVisualTies,
     DetectedVisualTremolo,
@@ -84,6 +85,24 @@ class MeasureOcrInput:
     visual_ties: DetectedVisualTies | None = None
     visual_stroke_arrows: tuple[float, ...] | None = None
     printed_bar_number: int | None = None
+    mode: Literal["tab", "both"] = "tab"
+    is_empty_tab: bool = False
+    forced_time_signature: TimeSignatureIR | None = None
+    visual_beat_dots: tuple[bool, ...] | None = None
+    visual_both_features: BothModeVisualFeatures | None = None
+
+
+@dataclass(frozen=True)
+class TrackAssemblyConfig:
+    """Per-track configuration when assembling a multi-track ScoreIR."""
+
+    name: str = "Guitar"
+    tuning_midi: list[int] = field(default_factory=lambda: [64, 59, 55, 50, 45, 40])
+    capo: int = 0
+    max_fret: int = 24
+    color: tuple[int, int, int] = (255, 0, 0)
+    channel_program: int = 29
+    channel_name: str = "Overdriven Guitar"
 
 
 def parse_observation_duration(raw: str | None) -> DurationIR:
@@ -421,20 +440,122 @@ def assemble_observations_to_score(
 
         # 1. State inheritance (time signature, key signature)
         state = obs.get("state") if isinstance(obs.get("state"), dict) else {}
-        time_fact = state.get("time") if isinstance(state.get("time"), dict) else None
-        if time_fact and time_fact.get("status") == "observed" and isinstance(time_fact.get("value"), str):
-            tm = _TIME_RE.match(time_fact["value"].strip())
-            if tm:
-                num, den = int(tm.group(1)), int(tm.group(2))
-                if 1 <= num <= 32 and den in (1, 2, 4, 8, 16, 32):
-                    cur_ts = TimeSignatureIR(numerator=num, denominator=cast(Any, den))
+        if item.forced_time_signature is not None:
+            cur_ts = item.forced_time_signature.model_copy()
+        else:
+            time_fact = state.get("time") if isinstance(state.get("time"), dict) else None
+            if time_fact and time_fact.get("status") == "observed" and isinstance(time_fact.get("value"), str):
+                tm = _TIME_RE.match(time_fact["value"].strip())
+                if tm:
+                    num, den = int(tm.group(1)), int(tm.group(2))
+                    if 1 <= num <= 32 and den in (1, 2, 4, 8, 16, 32):
+                        cur_ts = TimeSignatureIR(numerator=num, denominator=cast(Any, den))
 
         key_fact = state.get("key") if isinstance(state.get("key"), dict) else None
         if key_fact and key_fact.get("status") == "observed" and isinstance(key_fact.get("value"), int):
             cur_key = _signed_key_to_tg(key_fact["value"])
 
+        # Short-circuit visually verified empty-TAB measures (e.g. rest bar with a printed time signature
+        # on the 5-line notation staff) to prevent VLM fret hallucinations while keeping cur_ts intact.
+        meas_precise_len = cur_ts.numerator * (WHOLE_PRECISE_DURATION // cur_ts.denominator)
+        if item.is_empty_tab:
+            rest_beats = [
+                BeatIR(duration=d, is_rest=True, notes=[], confidence=0.98)
+                for d in decompose_precise_duration(meas_precise_len)
+            ]
+            open_state = _OpenSpanState(
+                pm_active=open_state.pm_active,
+                let_ring_active=open_state.let_ring_active,
+            )
+            headers.append(
+                MeasureHeaderIR(
+                    number=bar_idx + 1,
+                    time_signature=cur_ts.model_copy(),
+                    tempo=TempoIR(bpm=round(bpm)),
+                    source_start_sec=item.source_start_sec,
+                    source_end_sec=item.source_end_sec,
+                    confidence=0.98,
+                    warnings=warnings,
+                )
+            )
+            track_measures.append(
+                TrackMeasureIR(
+                    clef="treble",
+                    key_signature=cur_key,
+                    beats=rest_beats,
+                    confidence=0.98,
+                    source_timestamp_sec=item.source_start_sec,
+                    warnings=warnings,
+                )
+            )
+            continue
+
         # 2. Parse primary voice events
         primary_voice_id, raw_events = _select_primary_voice(obs)
+        # In 'both' mode, if VLM split the tail of a single-voice measure into a secondary voice
+        # (leaving voice 0 strictly shorter than meas_precise_len AND with fewer non-rest beats
+        # than the visually detected TAB beat columns), recover the missing tail events when they
+        # complete BOTH meas_precise_len and visual tab_beat_count exactly.
+        if item.mode == "both" and item.visual_both_features is not None:
+            raw_voices_all = obs.get("voices") if isinstance(obs.get("voices"), list) else []
+            vb_mv = item.visual_both_features
+            if len(raw_voices_all) > 1 and vb_mv.tab_beat_count >= 2:
+                v0_p = sum(
+                    duration_to_precise(parse_observation_duration(ev.get("duration")))
+                    for ev in raw_events
+                    if isinstance(ev, dict)
+                )
+                v0_nr = sum(
+                    1
+                    for ev in raw_events
+                    if isinstance(ev, dict)
+                    and str(ev.get("status") or "normal").lower() != "rest"
+                    and isinstance(ev.get("notes"), list)
+                    and len(ev["notes"]) > 0
+                )
+                if 0 < v0_p < meas_precise_len and v0_nr < vb_mv.tab_beat_count:
+                    rem_p = meas_precise_len - v0_p
+                    rem_nr = vb_mv.tab_beat_count - v0_nr
+                    for v_alt in raw_voices_all:
+                        if not isinstance(v_alt, dict) or v_alt.get("voice") == primary_voice_id:
+                            continue
+                        alt_evs = [
+                            e
+                            for e in (v_alt.get("events") or [])
+                            if isinstance(e, dict) and e.get("duration") is not None
+                        ]
+                        if not alt_evs:
+                            continue
+                        dedup_alt: list[dict[str, Any]] = []
+                        for e in alt_evs:
+                            if (
+                                dedup_alt
+                                and str(e.get("status") or "normal").lower() != "rest"
+                                and str(dedup_alt[-1].get("status") or "normal").lower() != "rest"
+                                and e.get("duration") == dedup_alt[-1].get("duration")
+                                and e.get("notes") == dedup_alt[-1].get("notes")
+                            ):
+                                continue
+                            dedup_alt.append(e)
+                        for cand_tail in (alt_evs, dedup_alt):
+                            tp = sum(
+                                duration_to_precise(parse_observation_duration(e.get("duration")))
+                                for e in cand_tail
+                            )
+                            tnr = sum(
+                                1
+                                for e in cand_tail
+                                if str(e.get("status") or "normal").lower() != "rest"
+                                and isinstance(e.get("notes"), list)
+                                and len(e["notes"]) > 0
+                            )
+                            if tp == rem_p and tnr == rem_nr:
+                                raw_events = list(raw_events) + list(cand_tail)
+                                break
+                        else:
+                            continue
+                        break
+
         beats: list[BeatIR] = []
         # Map (event_idx, note_idx) -> NoteIR for relation linking
         note_lookup: dict[tuple[int, int], NoteIR] = {}
@@ -443,7 +564,6 @@ def assemble_observations_to_score(
         # Track events whose raw notes were explicit dead notes ('x'), never hidden-fret ties
         explicit_dead_evs: set[int] = set()
         meas_ticks_for_x = max(1, cur_ts.measure_ticks())
-        meas_precise_len = cur_ts.numerator * (WHOLE_PRECISE_DURATION // cur_ts.denominator)
         cum_parsed_precise = 0
 
         for ev_idx, ev in enumerate(raw_events):
@@ -527,6 +647,45 @@ def assemble_observations_to_score(
                     note_ir = NoteIR(string=raw_str, fret=fret_val, effects=eff, confidence=0.95)
                     notes.append(note_ir)
                     note_lookup[(ev_idx, n_idx)] = note_ir
+
+                # In 'both' mode, propagate notation-staff diamond noteheads / harm:* effects to TAB notes,
+                # and propagate chord-level staccato dots from notation_notes to multi-note TAB chords.
+                if item.mode == "both" and notes:
+                    not_notes = ev.get("notation_notes") if isinstance(ev.get("notation_notes"), list) else []
+                    for n_idx, n_ir in enumerate(notes):
+                        if n_ir.effects.harmonic is not None or n_ir.effects.dead_note:
+                            continue
+                        matched_not = (
+                            not_notes[n_idx]
+                            if n_idx < len(not_notes) and isinstance(not_notes[n_idx], dict)
+                            else (not_notes[0] if len(not_notes) == 1 and len(notes) == 1 and isinstance(not_notes[0], dict) else None)
+                        )
+                        if matched_not is not None:
+                            if matched_not.get("notehead") == "diamond":
+                                n_ir.effects.harmonic = HarmonicIR(type="N.H", data=0)
+                            else:
+                                for nef in matched_not.get("effects") or []:
+                                    if isinstance(nef, str) and nef.startswith("harm:"):
+                                        _apply_note_effect_token(n_ir.effects, nef)
+                    next_ev_is_rest = (
+                        ev_idx + 1 < len(raw_events)
+                        and isinstance(raw_events[ev_idx + 1], dict)
+                        and (
+                            str(raw_events[ev_idx + 1].get("status") or "normal").lower() == "rest"
+                            or not (raw_events[ev_idx + 1].get("notes") or [])
+                        )
+                    )
+                    if (
+                        len(notes) >= 2
+                        and next_ev_is_rest
+                        and not any(n_ir.effects.dead_note for n_ir in notes)
+                        and any(
+                            isinstance(nn, dict) and "stacc" in (nn.get("effects") or [])
+                            for nn in not_notes
+                        )
+                    ):
+                        for n_ir in notes:
+                            n_ir.effects.staccato = True
 
                 if ev_had_explicit_dead and not ev_had_null_fret and notes and all(n.effects.dead_note for n in notes):
                     explicit_dead_evs.add(ev_idx)
@@ -702,6 +861,59 @@ def assemble_observations_to_score(
                     ev_to = ev_from
                 elif isinstance(r_end, list) and len(r_end) >= 2 and isinstance(r_end[1], int):
                     ev_to = min(len(beats) - 1, r_end[1])
+
+                # In 'both' mode, visually align printed above-TAB labels & dashed spans
+                # ('P.M. ----|', 'let ring') onto the exact TAB beat columns whenever the
+                # detected TAB column count matches the measure's non-rest beat count 1:1.
+                if (
+                    item.mode == "both"
+                    and item.visual_both_features is not None
+                    and isinstance(r_start, list)
+                ):
+                    vb_lbl = item.visual_both_features
+                    non_rest_bis_lbl = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                    if vb_lbl.tab_beat_count == len(non_rest_bis_lbl) and non_rest_bis_lbl:
+                        raw_spans = (
+                            vb_lbl.above_tab_label_spans
+                            if vb_lbl.above_tab_label_spans
+                            else tuple((idx_l, idx_l) for idx_l in vb_lbl.above_tab_label_beat_indices)
+                        )
+                        beat_spans = [
+                            (non_rest_bis_lbl[s], non_rest_bis_lbl[e])
+                            for s, e in raw_spans
+                            if 0 <= s <= e < len(non_rest_bis_lbl)
+                        ]
+                        if beat_spans:
+                            if eff_kind == "pm":
+                                pm_cands = [
+                                    (vs, ve)
+                                    for vs, ve in beat_spans
+                                    if vs <= ev_from <= ve or abs(vs - ev_from) <= 1
+                                ]
+                                if pm_cands:
+                                    vs, ve = min(
+                                        pm_cands,
+                                        key=lambda sp: (
+                                            0 if sp[0] <= ev_from <= sp[1] else 1,
+                                            abs(sp[0] - ev_from),
+                                        ),
+                                    )
+                                    ev_from = vs
+                                    if r_end is None:
+                                        ev_to = ve
+                                    elif r_end == "right":
+                                        ev_to = ve
+                                        if ve < len(beats) - 1:
+                                            next_open.pm_active = False
+                                    elif isinstance(r_end, list) and ev_to < ve:
+                                        ev_to = ve
+                            elif eff_kind == "let" and r_end is None:
+                                lbl_starts = [vs for vs, _ in beat_spans]
+                                if ev_from not in lbl_starts:
+                                    nearest_lbl = min(lbl_starts, key=lambda idx_l: abs(idx_l - ev_from))
+                                    if abs(nearest_lbl - ev_from) == 1:
+                                        ev_from = nearest_lbl
+                                        ev_to = ev_from
 
                 for b_i in range(ev_from, min(len(beats), ev_to + 1)):
                     for n in beats[b_i].notes:
@@ -966,6 +1178,7 @@ def assemble_observations_to_score(
         # - Only explicit tie relations above set tied=True.
         # - If a null-fret note sits inside a dead-note ('X') cutting chord, treat it as 'X' (dead_note)!
         # - Otherwise remove the unreadable null-fret ghost note cleanly.
+        null_rest_beat_ids: set[int] = set()
         for ev_i, n_i in sorted(null_fret_notes):
             note_ir = note_lookup.get((ev_i, n_i))
             if note_ir is None or note_ir.tied or note_ir.effects.dead_note:
@@ -980,6 +1193,7 @@ def assemble_observations_to_score(
                     beat.notes.remove(note_ir)
                 if not beat.notes:
                     beat.is_rest = True
+                    null_rest_beat_ids.add(id(beat))
 
         # Ink-verified in-measure chord completion (runs AFTER null_fret_notes cleanup so any
         # unreadable null-fret chord string like Bar 83 b5 S6:None is cleanly restored from its
@@ -1637,6 +1851,380 @@ def assemble_observations_to_score(
                     if not n.tied and not n.effects.dead_note:
                         n.effects.staccato = True
 
+        # 'both'-mode enhancements (notation+TAB):
+        # 1. Parenthesized tied continuation notes like '(5)' / '(2)' are often tagged as ghost_note
+        #    by VLMs because Guitar Pro draws ties on the 5-line staff and parentheses on TAB.
+        #    Promote any matching (string, fret) continuation to tied=True and clear ghost_note.
+        # 2. Repair inconsistent event durations using exact start-tick deltas when start ticks form
+        #    an exact partition of the measure into standard musical durations.
+        if item.mode == "both" and beats:
+            # 0. Single-chord full-measure phantom-beat removal:
+            #    When long cross-barline tie arcs cause the VLM to hallucinate phantom 2nd/3rd beats
+            #    or rests inside a measure that visually contains strictly ONE TAB chord and ZERO
+            #    right-side rests on the 5-line staff:
+            #    (a) Stemless whole-note chord (0 notation stems) -> collapse to single full-bar beat.
+            #    (b) Beat 0 already declared full measure duration (e.g. 'w' in 4/4, 'h.' in 3/4) ->
+            #        drop phantom trailing beats.
+            vb_feat = item.visual_both_features
+            if (
+                vb_feat is not None
+                and vb_feat.tab_beat_count == 1
+                and not vb_feat.has_right_notation_rest
+                and not beats[0].is_rest
+                and beats[0].notes
+            ):
+                full_parts = decompose_precise_duration(meas_precise_len)
+                if len(full_parts) == 1 and duration_to_precise(full_parts[0]) == meas_precise_len:
+                    if vb_feat.notation_stem_count == 0 and (
+                        len(beats) > 1 or duration_to_precise(beats[0].duration) != meas_precise_len
+                    ):
+                        beats = [beats[0]]
+                        beats[0].duration = full_parts[0]
+                    elif len(beats) > 1 and duration_to_precise(beats[0].duration) == meas_precise_len:
+                        beats = [beats[0]]
+
+            # 0a-2. Drop trailing phantom rests originating solely from all-null-fret tie-arc events
+            #       when visual inspection confirms there is NO rest after the last TAB beat.
+            if (
+                vb_feat is not None
+                and not vb_feat.has_trailing_notation_rest
+                and len(beats) >= 2
+                and id(beats[-1]) in null_rest_beat_ids
+            ):
+                while len(beats) >= 2 and id(beats[-1]) in null_rest_beat_ids:
+                    beats.pop()
+
+            # 0b. Overflowing phantom duplicate chord removal:
+            #     (i) All non-rest beats where BOTH TAB columns and notation stems agree on K >= 2
+            #         beats, VLM emitted K + 1 beats overflowing meas_precise_len, and dropping one
+            #         untied chord near-duplicate yields an EXACT duration + visual dot fit.
+            #     (ii) Mixed rest/non-rest overflowing bar where VLM appended an exact trailing
+            #          duplicate chord beyond tab_beat_count, and dropping it fits meas_precise_len.
+            if (
+                vb_feat is not None
+                and vb_feat.tab_beat_count >= 2
+                and sum(duration_to_precise(b.duration) for b in beats) > meas_precise_len
+            ):
+                if (
+                    vb_feat.notation_stem_count == vb_feat.tab_beat_count
+                    and len(beats) == vb_feat.tab_beat_count + 1
+                    and all(not b.is_rest and b.notes for b in beats)
+                ):
+                    dup_drop_cands: list[int] = []
+                    for k_dup in range(1, len(beats)):
+                        prev_ns = beats[k_dup - 1].notes
+                        cur_ns = beats[k_dup].notes
+                        if len(prev_ns) < 2 or len(cur_ns) < 2:
+                            continue
+                        if any(n.tied for n in cur_ns):
+                            continue
+                        prev_strs = {n.string for n in prev_ns}
+                        cur_strs = {n.string for n in cur_ns}
+                        if prev_strs != cur_strs:
+                            continue
+                        prev_pairs = {(n.string, n.fret, n.effects.dead_note) for n in prev_ns}
+                        cur_pairs = {(n.string, n.fret, n.effects.dead_note) for n in cur_ns}
+                        if len(prev_pairs & cur_pairs) < max(2, len(cur_pairs) - 1):
+                            continue
+                        rem_beats = beats[:k_dup] + beats[k_dup + 1 :]
+                        if sum(duration_to_precise(b.duration) for b in rem_beats) != meas_precise_len:
+                            continue
+                        if len(vb_feat.beat_dots) == len(rem_beats) and all(
+                            (b.duration.dotted or b.duration.double_dotted) == d
+                            for b, d in zip(rem_beats, vb_feat.beat_dots)
+                        ):
+                            dup_drop_cands.append(k_dup)
+                    if len(dup_drop_cands) == 1:
+                        drop_i = dup_drop_cands[0]
+                        beats = beats[:drop_i] + beats[drop_i + 1 :]
+                else:
+                    nr_bis_dup = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                    if len(nr_bis_dup) == vb_feat.tab_beat_count + 1 and len(nr_bis_dup) >= 2:
+                        last_nr = nr_bis_dup[-1]
+                        prev_nr = nr_bis_dup[-2]
+                        if (
+                            last_nr == len(beats) - 1
+                            and len(beats[last_nr].notes) >= 2
+                            and not any(n.tied for n in beats[last_nr].notes)
+                            and {(n.string, n.fret, n.effects.dead_note) for n in beats[last_nr].notes}
+                            == {(n.string, n.fret, n.effects.dead_note) for n in beats[prev_nr].notes}
+                        ):
+                            rem_beats = beats[:last_nr]
+                            if sum(duration_to_precise(b.duration) for b in rem_beats) == meas_precise_len:
+                                beats = rem_beats
+
+            # 0c. Visual verification of VLM-emitted fade_in:
+            #     In 'both' mode, VLMs occasionally hallucinate 'fade' on arpeggiated/tied chords
+            #     that have no '<' hairpin printed above the TAB or notation staff.
+            if vb_feat is not None and any(
+                n.effects.fade_in for b in beats for n in b.notes
+            ):
+                non_rest_bis_fade = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                if vb_feat.tab_beat_count == len(non_rest_bis_fade) and non_rest_bis_fade:
+                    valid_fade_bis = {
+                        non_rest_bis_fade[fi]
+                        for fi in vb_feat.fade_in_beat_indices
+                        if 0 <= fi < len(non_rest_bis_fade)
+                    }
+                    for bi, b in enumerate(beats):
+                        if bi not in valid_fade_bis:
+                            for n in b.notes:
+                                n.effects.fade_in = False
+                elif vb_feat.tab_beat_count == 1 and not vb_feat.fade_in_beat_indices:
+                    for b in beats:
+                        for n in b.notes:
+                            n.effects.fade_in = False
+
+            # 0d. Visual brush/arpeggio stroke arrow alignment:
+            #     In 'both' mode, align wavy vertical stroke arrows on the TAB staff 1:1 onto
+            #     multi-note chord beats (stripping misplaced VLM stroke arrows on non-arrow beats).
+            if vb_feat is not None and vb_feat.beat_stroke_directions:
+                non_rest_bis_str = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                if (
+                    vb_feat.tab_beat_count == len(non_rest_bis_str)
+                    and len(vb_feat.beat_stroke_directions) == len(non_rest_bis_str)
+                ):
+                    for nr_i, bi in enumerate(non_rest_bis_str):
+                        vis_dir = vb_feat.beat_stroke_directions[nr_i]
+                        b_str = beats[bi]
+                        if (
+                            vis_dir in ("down", "up")
+                            and len(b_str.notes) >= 2
+                            and not all(n.tied for n in b_str.notes)
+                        ):
+                            b_str.stroke = StrokeIR(direction=vis_dir, value=16)  # type: ignore[arg-type]
+                        elif b_str.stroke is not None:
+                            b_str.stroke = None
+
+            # 1a. Cross-barline parenthesized / tied chord continuation on beat 0
+            b0 = beats[0]
+            if not b0.is_rest and b0.notes and open_state.last_beat_notes_by_string:
+                has_tie_evidence = bool(incoming_tie_notes_b0) or bool(open_state.outgoing_ties_by_string)
+                all_ghost_matching = all(
+                    n.effects.ghost_note
+                    and not n.effects.dead_note
+                    and open_state.last_beat_notes_by_string.get(n.string) == (n.fret, False)
+                    for n in b0.notes
+                )
+                for n in b0.notes:
+                    if n.effects.dead_note:
+                        continue
+                    prev_nf = open_state.last_beat_notes_by_string.get(n.string)
+                    if prev_nf is None or prev_nf[1]:
+                        continue
+                    prev_fret = prev_nf[0]
+                    # Explicit incoming cross-bar tie ("left"): a tied note cannot change fret,
+                    # so inherit prev_fret when a parenthesized continuation digit (e.g. '(5)'->'6')
+                    # was misread by OCR.
+                    if n.tied and n.fret != prev_fret:
+                        n.fret = prev_fret
+                        n.effects.ghost_note = False
+                        continue
+                    if n.tied:
+                        continue
+                    if prev_fret == n.fret:
+                        if n.effects.ghost_note and (has_tie_evidence or all_ghost_matching):
+                            n.tied = True
+                            n.effects.ghost_note = False
+                        elif has_tie_evidence and len(incoming_tie_notes_b0) >= 1 and len(b0.notes) >= 2:
+                            # Multi-string tied chord where VLM emitted incoming tie on subset of strings
+                            if all(
+                                open_state.last_beat_notes_by_string.get(cn.string) == (cn.fret, False)
+                                for cn in b0.notes
+                                if not cn.effects.dead_note
+                            ):
+                                n.tied = True
+                                n.effects.ghost_note = False
+
+                # Multi-string tied chord single-note OCR typo recovery: when a >= 3-note chord
+                # has explicit incoming cross-bar ties on the other strings and shares the exact
+                # same string set as the previous measure's last beat with >= (N-1) notes already
+                # tied to the previous beat, inherit the remaining note's fret & tie cleanly.
+                non_dead_b0 = [n for n in b0.notes if not n.effects.dead_note]
+                if (
+                    len(non_dead_b0) >= 3
+                    and len(incoming_tie_notes_b0) >= 2
+                    and all(
+                        n.string in open_state.last_beat_notes_by_string
+                        and not open_state.last_beat_notes_by_string[n.string][1]
+                        for n in non_dead_b0
+                    )
+                ):
+                    untied_b0 = [n for n in non_dead_b0 if not n.tied]
+                    if len(untied_b0) == 1:
+                        target_n = untied_b0[0]
+                        target_n.fret = open_state.last_beat_notes_by_string[target_n.string][0]
+                        target_n.tied = True
+                        target_n.effects.ghost_note = False
+
+            # 1b. In-measure parenthesized tie continuation (beats[i] immediately following beats[i-1])
+            for bi in range(1, len(beats)):
+                prev_b = beats[bi - 1]
+                cur_b = beats[bi]
+                if prev_b.is_rest or not prev_b.notes or cur_b.is_rest or not cur_b.notes:
+                    continue
+                prev_map = {n.string: (n.fret, n.effects.dead_note) for n in prev_b.notes}
+                has_local_tie = bi in local_tie_sources
+                for n in cur_b.notes:
+                    if n.tied or n.effects.dead_note:
+                        continue
+                    if n.effects.ghost_note and prev_map.get(n.string) == (n.fret, False):
+                        if has_local_tie or all(cn.effects.ghost_note for cn in cur_b.notes):
+                            n.tied = True
+                            n.effects.ghost_note = False
+
+            # 2a. Visual augmentation-dot (single & double dot) duration repair (before start-tick fallback!):
+            #     Check the 5-line notation staff's actual augmentation dot count (0, 1, or 2)
+            #     aligned 1:1 to TAB beat columns. Apply ONLY if setting dotted / double_dotted
+            #     from visual dot counts makes the measure sum fit meas_precise_len EXACTLY.
+            eff_dot_counts: tuple[int, ...] | None = None
+            if vb_feat is not None and vb_feat.beat_dot_counts:
+                eff_dot_counts = vb_feat.beat_dot_counts
+            elif item.visual_beat_dots is not None:
+                eff_dot_counts = tuple(1 if d else 0 for d in item.visual_beat_dots)
+            elif vb_feat is not None:
+                eff_dot_counts = tuple(1 if d else 0 for d in vb_feat.beat_dots)
+
+            # 2a-i. Double-dotted beat with phantom trailing rest:
+            #       VLMs frequently read a double-dotted note (e.g. 'h..' = 3.5 beats) as single-dotted
+            #       ('h.' = 3.0 beats) and invent a phantom trailing rest ('e') to fill the leftover 0.5
+            #       beats. When visual inspection confirms a double-dot (dot_count == 2) AND zero rest
+            #       glyph after the last TAB beat, and applying visual dot counts to the non-rest prefix
+            #       fills meas_precise_len EXACTLY, upgrade to double_dotted and drop the phantom rest.
+            if (
+                vb_feat is not None
+                and eff_dot_counts is not None
+                and not vb_feat.has_trailing_notation_rest
+                and any(dc == 2 for dc in eff_dot_counts)
+                and len(beats) > len(eff_dot_counts)
+                and all(b.is_rest for b in beats[len(eff_dot_counts) :])
+            ):
+                nr_prefix = beats[: len(eff_dot_counts)]
+                if all(
+                    not b.is_rest
+                    and b.notes
+                    and b.duration.tuplet_enters == 1
+                    and b.duration.tuplet_times == 1
+                    for b in nr_prefix
+                ):
+                    cand_dd = [
+                        DurationIR(
+                            value=b.duration.value,
+                            dotted=(dc == 1),
+                            double_dotted=(dc == 2),
+                        )
+                        for b, dc in zip(nr_prefix, eff_dot_counts)
+                    ]
+                    if sum(duration_to_precise(d) for d in cand_dd) == meas_precise_len:
+                        for b, cd in zip(nr_prefix, cand_dd):
+                            b.duration = cd
+                        beats = nr_prefix
+
+            # 2a-ii. Non-rest 1:1 visual dot-count repair when declared durations do not fit cur_ts.
+            cur_p_both = sum(duration_to_precise(b.duration) for b in beats)
+            if (
+                cur_p_both != meas_precise_len
+                and eff_dot_counts is not None
+                and len(eff_dot_counts) == len(beats)
+                and all(not b.is_rest and b.notes for b in beats)
+                and all(
+                    b.duration.tuplet_enters == 1 and b.duration.tuplet_times == 1
+                    for b in beats
+                )
+            ):
+                cand_durs = [
+                    DurationIR(
+                        value=b.duration.value,
+                        dotted=(dc == 1),
+                        double_dotted=(dc == 2),
+                    )
+                    for b, dc in zip(beats, eff_dot_counts)
+                ]
+                if sum(duration_to_precise(d) for d in cand_durs) == meas_precise_len:
+                    for b, cd in zip(beats, cand_durs):
+                        b.duration = cd
+                    cur_p_both = meas_precise_len
+
+            # 2a-iii. Visual hollow-notehead quarter-to-half promotion:
+            #         When a measure is strictly underfilled (cur_p_both < meas_precise_len) because
+            #         VLM misread a hollow half-notehead ('h' / 'h.') as a solid quarter ('q' / 'q.'),
+            #         promote visually hollow quarter beats (value=4 -> value=2) ONLY when the
+            #         resulting measure sum fits meas_precise_len EXACTLY.
+            if (
+                cur_p_both < meas_precise_len
+                and vb_feat is not None
+                and vb_feat.beat_hollow_noteheads
+            ):
+                nr_bis_hol = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                if len(nr_bis_hol) == len(vb_feat.beat_hollow_noteheads):
+                    cand_hol_durs = [b.duration for b in beats]
+                    promoted_any = False
+                    for nr_i, bi in enumerate(nr_bis_hol):
+                        b_h = beats[bi]
+                        if (
+                            vb_feat.beat_hollow_noteheads[nr_i]
+                            and b_h.duration.value == 4
+                            and b_h.duration.tuplet_enters == 1
+                            and b_h.duration.tuplet_times == 1
+                        ):
+                            cand_hol_durs[bi] = DurationIR(
+                                value=2,
+                                dotted=b_h.duration.dotted,
+                                double_dotted=b_h.duration.double_dotted,
+                            )
+                            promoted_any = True
+                    if promoted_any and sum(duration_to_precise(d) for d in cand_hol_durs) == meas_precise_len:
+                        for bi, cd in enumerate(cand_hol_durs):
+                            beats[bi].duration = cd
+                        cur_p_both = meas_precise_len
+
+            # 2b. Start-tick delta duration repair (only when declared durations still don't fit cur_ts)
+            if cur_p_both != meas_precise_len and all(b.start_tick_in_measure is not None for b in beats):
+                starts = [int(b.start_tick_in_measure) for b in beats if b.start_tick_in_measure is not None]
+                if (
+                    len(starts) == len(beats)
+                    and starts[0] == 0
+                    and starts[-1] < meas_ticks_for_x
+                    and all(starts[k] < starts[k + 1] for k in range(len(starts) - 1))
+                ):
+                    tick_deltas = [starts[k + 1] - starts[k] for k in range(len(starts) - 1)] + [
+                        meas_ticks_for_x - starts[-1]
+                    ]
+                    # Convert MIDI ticks (960 PPQ -> quarter = WHOLE_PRECISE_DURATION // 4) to precise units
+                    repaired_durs: list[DurationIR] = []
+                    all_exact = True
+                    for td in tick_deltas:
+                        if td <= 0 or (td * (WHOLE_PRECISE_DURATION // 4)) % 960 != 0:
+                            all_exact = False
+                            break
+                        p_u = (td * (WHOLE_PRECISE_DURATION // 4)) // 960
+                        parts = decompose_precise_duration(p_u)
+                        if len(parts) == 1 and duration_to_precise(parts[0]) == p_u:
+                            repaired_durs.append(parts[0])
+                        else:
+                            all_exact = False
+                            break
+                    if (
+                        all_exact
+                        and len(repaired_durs) == len(beats)
+                        and sum(duration_to_precise(d) for d in repaired_durs) == meas_precise_len
+                    ):
+                        for b, rd in zip(beats, repaired_durs):
+                            b.duration = rd
+
+            # 3. Single-beat outgoing-tie duration completion: a solitary non-rest beat in a measure
+            #    that ties across the right barline must sustain to the barline (no trailing rests).
+            if (
+                len(beats) == 1
+                and not beats[0].is_rest
+                and beats[0].notes
+                and next_open.outgoing_ties_by_string
+                and duration_to_precise(beats[0].duration) < meas_precise_len
+            ):
+                full_parts = decompose_precise_duration(meas_precise_len)
+                if len(full_parts) == 1 and duration_to_precise(full_parts[0]) == meas_precise_len:
+                    beats[0].duration = full_parts[0]
+
         # Record any outgoing tie and last-beat note state for the next measure
         if beats and not beats[-1].is_rest and beats[-1].notes:
             next_open.last_beat_notes_by_string = {
@@ -1685,5 +2273,291 @@ def assemble_observations_to_score(
                 measures=track_measures,
             )
         ],
+    )
+    return sanitize_score_for_tuxguitar(score)
+
+
+def _extract_observed_time_sig(obs: dict[str, Any]) -> TimeSignatureIR | None:
+    """Parse an explicitly observed ``state.time`` from one Observation JSON dict."""
+    state = obs.get("state") if isinstance(obs.get("state"), dict) else {}
+    time_fact = state.get("time") if isinstance(state.get("time"), dict) else None
+    if time_fact and time_fact.get("status") == "observed" and isinstance(time_fact.get("value"), str):
+        tm = _TIME_RE.match(time_fact["value"].strip())
+        if tm:
+            num, den = int(tm.group(1)), int(tm.group(2))
+            if 1 <= num <= 32 and den in (1, 2, 4, 8, 16, 32):
+                return TimeSignatureIR(numerator=num, denominator=cast(Any, den))
+    return None
+
+
+def _estimate_obs_precise_duration(obs: dict[str, Any]) -> int | None:
+    """Estimate total precise duration of primary voice events in one raw observation."""
+    _, raw_events = _select_primary_voice(obs)
+    if not raw_events:
+        return None
+    total = 0
+    for ev in raw_events:
+        if not isinstance(ev, dict):
+            continue
+        dur_raw = ev.get("duration")
+        if not isinstance(dur_raw, str):
+            continue
+        total += duration_to_precise(parse_observation_duration(dur_raw))
+    return total if total > 0 else None
+
+
+_STANDARD_METERS_PRECISE: list[tuple[int, TimeSignatureIR]] = [
+    (num * (WHOLE_PRECISE_DURATION // den), TimeSignatureIR(numerator=num, denominator=cast(Any, den)))
+    for num, den in (
+        (1, 4),
+        (2, 4),
+        (3, 4),
+        (4, 4),
+        (5, 4),
+        (6, 4),
+        (3, 8),
+        (5, 8),
+        (6, 8),
+        (7, 8),
+        (9, 8),
+        (12, 8),
+    )
+]
+
+
+def _infer_meter_from_precise_duration(est_p: int) -> TimeSignatureIR | None:
+    """Map an exact measure precise duration back to a standard time signature (preferring /4 meters)."""
+    for p_val, ts in _STANDARD_METERS_PRECISE:
+        if est_p == p_val:
+            return ts.model_copy()
+    return None
+
+
+def _resolve_multitrack_time_signatures(
+    tracks_items: list[list[MeasureOcrInput]],
+    num_measures: int,
+) -> list[TimeSignatureIR]:
+    """Compute a unified per-measure time-signature timeline using cross-track consensus."""
+    resolved: list[TimeSignatureIR] = []
+    cur_ts = TimeSignatureIR(numerator=4, denominator=4)
+
+    for m_idx in range(num_measures):
+        cands: list[tuple[TimeSignatureIR, int | None, bool]] = []
+        saw_invalid_observed_time = False
+        non_empty_est_ps: list[int] = []
+        for t_items in tracks_items:
+            if m_idx >= len(t_items):
+                continue
+            item = t_items[m_idx]
+            obs = item.observation or {}
+            est_p = None if item.is_empty_tab else _estimate_obs_precise_duration(obs)
+            if est_p is not None:
+                non_empty_est_ps.append(est_p)
+            ts = _extract_observed_time_sig(obs)
+            if ts is not None:
+                if ts.denominator in (2, 4, 8) and 1 <= ts.numerator <= 12:
+                    cands.append((ts, est_p, item.is_empty_tab))
+                else:
+                    saw_invalid_observed_time = True
+            else:
+                state = obs.get("state") if isinstance(obs.get("state"), dict) else {}
+                tf = state.get("time") if isinstance(state.get("time"), dict) else None
+                if tf and tf.get("status") in ("observed", "unknown"):
+                    saw_invalid_observed_time = True
+
+        if cands:
+            # Vote by (numerator, denominator), rewarding agreement across tracks and duration fit
+            votes: dict[tuple[int, int], float] = {}
+            for ts, est_p, is_empty in cands:
+                key = (ts.numerator, ts.denominator)
+                ts_len = ts.numerator * (WHOLE_PRECISE_DURATION // ts.denominator)
+                weight = 1.0
+                if not is_empty:
+                    weight += 0.35
+                if est_p is not None:
+                    if est_p == ts_len:
+                        weight += 0.90
+                    elif abs(est_p - ts_len) <= WHOLE_PRECISE_DURATION // 8:
+                        weight += 0.30
+                votes[key] = votes.get(key, 0.0) + weight
+
+            best_key = max(votes, key=lambda k: votes[k])
+            best_ts = TimeSignatureIR(numerator=best_key[0], denominator=cast(Any, best_key[1]))
+            cur_ts = best_ts
+        elif saw_invalid_observed_time and non_empty_est_ps:
+            # A time signature was visibly printed on this bar, but OCR misread an invalid denominator
+            # (e.g. '7/1' for '2/4'). Recover the exact meter from the bar's non-empty beat duration sum.
+            cur_len = cur_ts.numerator * (WHOLE_PRECISE_DURATION // cur_ts.denominator)
+            for ep in non_empty_est_ps:
+                inferred = _infer_meter_from_precise_duration(ep)
+                if inferred is not None and ep != cur_len:
+                    cur_ts = inferred
+                    break
+
+        resolved.append(cur_ts.model_copy())
+
+    return resolved
+
+
+_DEFAULT_TRACK_COLORS: tuple[tuple[int, int, int], ...] = (
+    (255, 0, 0),
+    (0, 128, 255),
+    (0, 180, 80),
+    (200, 100, 255),
+)
+
+
+def assemble_multitrack_observations_to_score(
+    tracks_items: list[list[MeasureOcrInput]],
+    metadata: SongMetadata,
+    track_configs: list[TrackAssemblyConfig],
+    bpm: float = 120.0,
+    include_chords: bool = False,
+) -> ScoreIR:
+    """Assemble synchronized multi-track GuitarOCR observations into one valid TuxGuitar 2.0 ScoreIR.
+
+    Features:
+    - Cross-track time-signature consensus so odd-meter changes (1/4, 2/4, 3/4, 4/4, ...) stay
+      100% synchronized across all tracks even when one track is resting.
+    - Real-fret Capo normalization: keeps ``TrackIR.capo == 0``, shifts every non-dead note's fret
+      by ``+capo``, and annotates ``Capo N`` as beat text on the track's opening measure.
+    - Separate MIDI ``ChannelIR`` and color per track for clean independent playback in TuxGuitar.
+    """
+    if not tracks_items or not track_configs:
+        raise ValueError("tracks_items and track_configs must be non-empty")
+
+    num_measures = max((len(ti) for ti in tracks_items), default=0)
+    if num_measures == 0:
+        channels = [
+            ChannelIR(
+                id=idx + 1,
+                bank=0,
+                program=cfg.channel_program,
+                name=cfg.channel_name,
+            )
+            for idx, cfg in enumerate(track_configs)
+        ]
+        tracks = [
+            TrackIR(
+                name=cfg.name,
+                channel_id=idx + 1,
+                strings=list(cfg.tuning_midi),
+                capo=0,
+                max_fret=cfg.max_fret,
+                color=cfg.color,
+                measures=[TrackMeasureIR()],
+            )
+            for idx, cfg in enumerate(track_configs)
+        ]
+        return sanitize_score_for_tuxguitar(
+            ScoreIR(
+                metadata=metadata,
+                channels=channels,
+                measure_headers=[MeasureHeaderIR(number=1, tempo=TempoIR(bpm=bpm))],
+                tracks=tracks,
+            )
+        )
+
+    consensus_ts = _resolve_multitrack_time_signatures(tracks_items, num_measures)
+
+    channels: list[ChannelIR] = []
+    assembled_tracks: list[TrackIR] = []
+    shared_headers: list[MeasureHeaderIR] | None = None
+
+    for t_idx, (t_items, cfg) in enumerate(zip(tracks_items, track_configs)):
+        padded_items: list[MeasureOcrInput] = []
+        for m_idx in range(num_measures):
+            if m_idx < len(t_items):
+                src_item = t_items[m_idx]
+                padded_items.append(
+                    MeasureOcrInput(
+                        observation=src_item.observation,
+                        source_start_sec=src_item.source_start_sec,
+                        source_end_sec=src_item.source_end_sec,
+                        crop_image_name=src_item.crop_image_name,
+                        visual_bend=src_item.visual_bend,
+                        visual_bends=src_item.visual_bends,
+                        visual_tremolos=src_item.visual_tremolos,
+                        visual_glyphs=src_item.visual_glyphs,
+                        visual_ties=src_item.visual_ties,
+                        visual_stroke_arrows=src_item.visual_stroke_arrows,
+                        printed_bar_number=src_item.printed_bar_number,
+                        mode=src_item.mode,
+                        is_empty_tab=src_item.is_empty_tab,
+                        forced_time_signature=consensus_ts[m_idx],
+                        visual_beat_dots=src_item.visual_beat_dots,
+                        visual_both_features=src_item.visual_both_features,
+                    )
+                )
+            else:
+                padded_items.append(
+                    MeasureOcrInput(
+                        observation={"state": {}, "voices": [], "relations": []},
+                        mode="both",
+                        is_empty_tab=True,
+                        forced_time_signature=consensus_ts[m_idx],
+                    )
+                )
+
+        single_score = assemble_observations_to_score(
+            items=padded_items,
+            metadata=metadata,
+            tuning_midi=cfg.tuning_midi,
+            bpm=bpm,
+            include_chords=include_chords,
+            max_fret=cfg.max_fret,
+        )
+
+        if shared_headers is None:
+            shared_headers = [h.model_copy(deep=True) for h in single_score.measure_headers]
+        else:
+            for m_idx, h in enumerate(single_score.measure_headers):
+                if m_idx < len(shared_headers):
+                    if shared_headers[m_idx].source_start_sec is None:
+                        shared_headers[m_idx].source_start_sec = h.source_start_sec
+                    if shared_headers[m_idx].source_end_sec is None:
+                        shared_headers[m_idx].source_end_sec = h.source_end_sec
+
+        tr = single_score.tracks[0].model_copy(deep=True)
+        tr.name = cfg.name
+        tr.channel_id = t_idx + 1
+        tr.capo = 0  # Always real-fret notation!
+        tr.color = cfg.color if cfg.color else _DEFAULT_TRACK_COLORS[t_idx % len(_DEFAULT_TRACK_COLORS)]
+
+        # Apply real-fret Capo shift (+capo) and annotate "Capo N" text at opening measure
+        if cfg.capo > 0:
+            max_seen_fret = cfg.max_fret
+            for meas in tr.measures:
+                for beat in meas.beats:
+                    if beat.is_rest:
+                        continue
+                    for note in beat.notes:
+                        if not note.effects.dead_note:
+                            note.fret = min(29, note.fret + cfg.capo)
+                            if note.fret > max_seen_fret:
+                                max_seen_fret = note.fret
+            tr.max_fret = min(29, max(cfg.max_fret, max_seen_fret))
+            if tr.measures and tr.measures[0].beats:
+                capo_label = f"Capo {cfg.capo}"
+                existing_txt = tr.measures[0].beats[0].text
+                tr.measures[0].beats[0].text = (
+                    f"{capo_label} ({existing_txt})" if existing_txt else capo_label
+                )
+
+        channels.append(
+            ChannelIR(
+                id=t_idx + 1,
+                bank=0,
+                program=cfg.channel_program,
+                name=cfg.channel_name or f"{cfg.name}",
+            )
+        )
+        assembled_tracks.append(tr)
+
+    score = ScoreIR(
+        metadata=metadata,
+        channels=channels,
+        measure_headers=shared_headers or [],
+        tracks=assembled_tracks,
     )
     return sanitize_score_for_tuxguitar(score)

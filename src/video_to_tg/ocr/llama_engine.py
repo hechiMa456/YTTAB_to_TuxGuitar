@@ -107,7 +107,7 @@ _EVENT_EFFECT_PATTERN = (
     r"^(?:slap:(?:none|tapping|slapping|popping)"
     r"|tempo:[1-9][0-9]{0,2}"
     r"|dyn:(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])"
-    r"|(?:chord|text):[^" + _WS_CLASS + r",{}|#()<>\[\]]+)$"
+    r"|(?:chord|text):[^" + _WS_CLASS + r",{}|#()<>\[\]]{1,24})$"
 )
 
 _TAB_OBSERVATION_SCHEMA: dict[str, Any] = {
@@ -178,8 +178,16 @@ _TAB_OBSERVATION_SCHEMA: dict[str, Any] = {
                             "required": ["start", "duration", "status", "notes"],
                             "properties": {
                                 "start": {"type": ["integer", "null"]},
-                                "duration": {"type": ["string", "null"]},
-                                "status": {"type": ["string", "null"]},
+                                "duration": {
+                                    "anyOf": [
+                                        {
+                                            "type": "string",
+                                            "pattern": r"^[whqestf]\.{0,2}(?:\[[1-9][0-9]?:[1-9][0-9]?\])?$",
+                                        },
+                                        {"type": "null"},
+                                    ]
+                                },
+                                "status": {"enum": ["normal", "rest", None]},
                                 "notes": {
                                     "anyOf": [
                                         {
@@ -245,6 +253,105 @@ _TAB_OBSERVATION_SCHEMA: dict[str, Any] = {
                     "voice": {"type": ["integer", "null"]},
                     "lane": {"type": ["number", "null"]},
                     "value": {"type": ["integer", "null"]},
+                },
+            },
+        },
+    },
+}
+
+_BOTH_OBSERVATION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["state", "voices", "relations"],
+    "properties": {
+        "state": _TAB_OBSERVATION_SCHEMA["properties"]["state"],
+        "voices": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["voice", "events"],
+                "properties": {
+                    "voice": {"type": "integer"},
+                    "events": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["start", "duration", "status", "notes", "notation_notes"],
+                            "properties": {
+                                "start": {"type": ["integer", "null"]},
+                                "duration": {
+                                    "anyOf": [
+                                        {
+                                            "type": "string",
+                                            "pattern": r"^[whqestf]\.{0,2}(?:\[[1-9][0-9]?:[1-9][0-9]?\])?$",
+                                        },
+                                        {"type": "null"},
+                                    ]
+                                },
+                                "status": {"enum": ["normal", "rest", None]},
+                                "notes": _TAB_OBSERVATION_SCHEMA["properties"]["voices"]["items"]["properties"]["events"]["items"]["properties"]["notes"],
+                                "notation_notes": {
+                                    "anyOf": [
+                                        {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "additionalProperties": False,
+                                                "required": ["staff_position"],
+                                                "properties": {
+                                                    "staff_position": {"type": ["integer", "null"]},
+                                                    "accidental": {
+                                                        "anyOf": [
+                                                            {"type": "integer", "minimum": -2, "maximum": 2},
+                                                            {"enum": ["unknown", None]},
+                                                        ]
+                                                    },
+                                                    "notehead": {
+                                                        "enum": [
+                                                            "normal",
+                                                            "x",
+                                                            "circle-x",
+                                                            "circle-slash",
+                                                            "diamond",
+                                                            "heavy-x",
+                                                            "heavy-x-hat",
+                                                            "triangle-up",
+                                                            None,
+                                                        ]
+                                                    },
+                                                    "effects": {
+                                                        "type": "array",
+                                                        "items": {
+                                                            "anyOf": [
+                                                                {"enum": _NOTE_EFFECTS},
+                                                                {"type": "string", "pattern": _NOTE_EFFECT_PATTERN},
+                                                            ]
+                                                        },
+                                                    },
+                                                },
+                                            },
+                                        },
+                                        {"type": "null"},
+                                    ]
+                                },
+                                "effects": _TAB_OBSERVATION_SCHEMA["properties"]["voices"]["items"]["properties"]["events"]["items"]["properties"]["effects"],
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        "relations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind", "start", "end"],
+                "properties": {
+                    **(_TAB_OBSERVATION_SCHEMA["properties"]["relations"]["items"]["properties"]),
+                    "representation": {"enum": ["tab", "notation", None]},
                 },
             },
         },
@@ -508,6 +615,41 @@ class ScoreOcrEngine:
                 pass
             self._log_path = None
 
+    @staticmethod
+    def _parse_json_object(content: str) -> dict[str, Any]:
+        """Parse a JSON object from model output, tolerating surrounding whitespace or fences."""
+        text = content.strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+                text = "\n".join(lines[1:-1]).strip()
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        raise json.JSONDecodeError("Could not parse JSON object from OCR output", text, max(0, len(text) - 1))
+
+    def _call_chat_completion(self, body: dict[str, Any]) -> tuple[str, str]:
+        payload = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self._base_url}/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.request_timeout_sec) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+        choice = result["choices"][0]
+        return str(choice["message"]["content"]), str(choice.get("finish_reason") or "")
+
     def recognize_measure(
         self,
         measure_rgb: np.ndarray,
@@ -520,16 +662,18 @@ class ScoreOcrEngine:
 
         b64_png = prepare_measure_png_b64(measure_rgb)
         prompt = _OBSERVATION_PROMPT_TEMPLATE.replace("{mode}", mode)
-        body = {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
-                        {"type": "text", "text": prompt},
-                    ],
-                }
-            ],
+        schema = _BOTH_OBSERVATION_SCHEMA if mode == "both" else _TAB_OBSERVATION_SCHEMA
+        base_messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_png}"}},
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ]
+        primary_body: dict[str, Any] = {
+            "messages": base_messages,
             "max_tokens": max_tokens,
             "temperature": 0,
             "cache_prompt": False,
@@ -537,22 +681,25 @@ class ScoreOcrEngine:
                 "type": "json_schema",
                 "json_schema": {
                     "name": "score_annotation",
-                    "schema": _TAB_OBSERVATION_SCHEMA,
+                    "schema": schema,
                 },
             },
         }
-        payload = json.dumps(body).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self._base_url}/v1/chat/completions",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=self.request_timeout_sec) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-
-        content = result["choices"][0]["message"]["content"]
-        return json.loads(content)
+        try:
+            content, _ = self._call_chat_completion(primary_body)
+            return self._parse_json_object(content)
+        except (urllib.error.HTTPError, json.JSONDecodeError):
+            # Fallback retry: disable strict peg json_schema and add mild repeat_penalty to break
+            # token-repetition loops (e.g. runaway "chord:x-x-x-...") or server-side peg errors.
+            retry_body: dict[str, Any] = {
+                "messages": base_messages,
+                "max_tokens": max_tokens,
+                "temperature": 0,
+                "repeat_penalty": 1.18,
+                "cache_prompt": False,
+            }
+            content, _ = self._call_chat_completion(retry_body)
+            return self._parse_json_object(content)
 
     def recognize_batch(
         self,

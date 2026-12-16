@@ -1811,3 +1811,1206 @@ def test_staccato_chord_propagation_visual_arc_completion_and_half_note_stem_rec
     # Unlabeled bend (empty mask above arrowhead) defaults to full-step (4 quarter-tones)
     blank = np.zeros((100, 100), dtype=np.uint8)
     assert _classify_bend_amount_label(blank, tip_x=50.0, tip_y=50.0, spacing=25.0) == 4
+
+
+def test_multitrack_both_mode_capo_odd_meter_parenthesized_tie_and_harmonics(tmp_path: Path) -> None:
+    """Verify multi-track assembly: real-fret Capo shift + text, odd-meter consensus, (fret) ties, harmonics."""
+    from video_to_tg.ocr.observation_adapter import (
+        TrackAssemblyConfig,
+        assemble_multitrack_observations_to_score,
+    )
+
+    # Bar 1 (4/4): T1 holds whole chord tied right; T2 (Capo 4) has misaligned durations with exact start ticks + X
+    t1_b1 = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 5},
+                            {"string": 2, "fret": 7},
+                            {"string": 3, "fret": 6},
+                        ],
+                        "notation_notes": [
+                            {"staff_position": 10},
+                            {"staff_position": 8},
+                            {"staff_position": 5},
+                        ],
+                    }
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": [0, 0, 0], "end": "right", "representation": "notation"},
+            {"kind": "tie", "start": [0, 0, 1], "end": "right", "representation": "notation"},
+        ],
+    }
+    t2_b1 = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "q.",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 0}, {"string": 2, "fret": 3}],
+                        "notation_notes": [],
+                    },
+                    {
+                        "start": 1440,
+                        "duration": "e.",  # Misread dot; start-tick delta is 480 (e)
+                        "status": "normal",
+                        "notes": [{"string": 3, "fret": "x"}],
+                        "notation_notes": [],
+                    },
+                    {
+                        "start": 1920,
+                        "duration": "e.",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 1}],
+                        "notation_notes": [],
+                    },
+                    {
+                        "start": 2640,
+                        "duration": "e.",  # Misread dot; start-tick delta is 480 (e)
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 0}],
+                        "notation_notes": [],
+                    },
+                    {
+                        "start": 3120,
+                        "duration": "e.",
+                        "status": "normal",
+                        "notes": [{"string": 3, "fret": 2}],
+                        "notation_notes": [],
+                    },
+                ],
+            }
+        ],
+        "relations": [],
+    }
+
+    # Bar 2 (4/4): T1 has parenthesized '(5)(7)(6)' misread as ghost -> must become tied=True, ghost=False
+    t1_b2 = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 5, "effects": ["ghost"]},
+                            {"string": 2, "fret": 7, "effects": ["ghost"]},
+                            {"string": 3, "fret": 6, "effects": ["ghost"]},
+                        ],
+                        "notation_notes": [],
+                    }
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": "left", "end": [0, 0, 0], "representation": "notation"},
+        ],
+    }
+    t2_b2 = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "rest",
+                        "notes": [],
+                        "notation_notes": [],
+                    }
+                ],
+            }
+        ],
+        "relations": [],
+    }
+
+    # Bar 3 (1/4 odd meter): T1 is empty TAB (hallucination blocked), T2 observes 1/4 + diamond harmonic <12>
+    t1_b3 = {
+        "state": {"time": {"status": "observed", "value": "1/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 11}],  # Hallucinated from "1/4"
+                        "notation_notes": [],
+                    }
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    t2_b3 = {
+        "state": {"time": {"status": "observed", "value": "1/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 12}],
+                        "notation_notes": [{"staff_position": 12, "notehead": "diamond"}],
+                    }
+                ],
+            }
+        ],
+        "relations": [],
+    }
+
+    score = assemble_multitrack_observations_to_score(
+        tracks_items=[
+            [
+                MeasureOcrInput(observation=t1_b1, mode="both"),
+                MeasureOcrInput(observation=t1_b2, mode="both"),
+                MeasureOcrInput(observation=t1_b3, mode="both", is_empty_tab=True),
+            ],
+            [
+                MeasureOcrInput(observation=t2_b1, mode="both"),
+                MeasureOcrInput(observation=t2_b2, mode="both", is_empty_tab=True),
+                MeasureOcrInput(observation=t2_b3, mode="both"),
+            ],
+        ],
+        metadata=SongMetadata(title="Multi-Track Both Test"),
+        track_configs=[
+            TrackAssemblyConfig(name="Guitar 1", tuning_midi=parse_tuning("standard"), capo=0),
+            TrackAssemblyConfig(name="Guitar 2", tuning_midi=parse_tuning("standard"), capo=4),
+        ],
+        bpm=128.0,
+    )
+
+    assert len(score.tracks) == 2
+    assert len(score.channels) == 2
+    assert validate_score_for_tuxguitar(score) == []
+
+    # Round-trip .tg binary validation
+    tg_path = tmp_path / "multi.tg"
+    write_tg(score, tg_path)
+    rt = read_tg(tg_path)
+    assert validate_score_for_tuxguitar(rt) == []
+    assert len(rt.tracks) == 2
+
+    # Bar 3 odd meter consensus: 1/4 for both tracks, T1 is pure rest (no hallucinated fret 11!)
+    assert score.measure_headers[2].time_signature.numerator == 1
+    assert score.measure_headers[2].time_signature.denominator == 4
+    assert score.tracks[0].measures[2].beats[0].is_rest is True
+
+    # T1 Bar 2: all 3 parenthesized chord notes became tied=True and ghost_note=False
+    t1_m2_notes = score.tracks[0].measures[1].beats[0].notes
+    assert [(n.string, n.fret, n.tied, n.effects.ghost_note) for n in t1_m2_notes] == [
+        (1, 5, True, False),
+        (2, 7, True, False),
+        (3, 6, True, False),
+    ]
+
+    # T2 Capo 4 -> real-fret shift (+4), TrackIR.capo == 0, "Capo 4" beat text on Bar 1
+    tr2 = score.tracks[1]
+    assert tr2.capo == 0
+    assert tr2.measures[0].beats[0].text == "Capo 4"
+    # Bar 1 beat 0: 0->4, 3->7; beat 1: dead note X stays fret 0 + dead_note=True!
+    assert [(n.string, n.fret) for n in tr2.measures[0].beats[0].notes] == [(1, 4), (2, 7)]
+    assert tr2.measures[0].beats[1].notes[0].fret == 0
+    assert tr2.measures[0].beats[1].notes[0].effects.dead_note is True
+    # Start-tick delta duration repair fixed beat 1 & 3 from dotted-eighth to plain eighth
+    assert [(b.duration.value, b.duration.dotted) for b in tr2.measures[0].beats] == [
+        (4, True),
+        (8, False),
+        (8, True),
+        (8, False),
+        (8, True),
+    ]
+    # Bar 3 harmonic: diamond notehead propagated N.H, fret shifted 12+4=16
+    h_note = tr2.measures[2].beats[0].notes[0]
+    assert h_note.fret == 16
+    assert h_note.effects.harmonic is not None and h_note.effects.harmonic.type == "N.H"
+
+    # Multi-track review.html generation works cleanly
+    rev = generate_review_html(
+        score=score,
+        debug_dir=tmp_path / "debug",
+        measure_image_relpaths=[None, None, None],
+        per_track_image_relpaths=[[None, None, None], [None, None, None]],
+        mode="page",
+        theme="light",
+        using_gpu=True,
+    )
+    assert rev.exists()
+    html_txt = rev.read_text(encoding="utf-8")
+    assert "Guitar 1" in html_txt and "Guitar 2" in html_txt and "Capo 4" in html_txt
+
+
+def test_both_mode_invalid_meter_fallback_and_single_beat_outgoing_tie() -> None:
+    """Verify invalid-denominator meter inference (e.g. '7/1' -> 2/4) and whole-bar outgoing tie completion."""
+    from video_to_tg.ocr.llama_engine import ScoreOcrEngine
+    from video_to_tg.ocr.observation_adapter import (
+        TrackAssemblyConfig,
+        assemble_multitrack_observations_to_score,
+    )
+
+    # Bar 1 (4/4): solitary chord with misread 'q' duration + outgoing right tie -> must expand to 'w'
+    t1_b1 = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 5}, {"string": 2, "fret": 7}],
+                        "notation_notes": [],
+                    }
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": [0, 0, 0], "end": "right", "representation": "notation"},
+            {"kind": "tie", "start": [0, 0, 1], "end": "right", "representation": "notation"},
+        ],
+    }
+    # Bar 2: VLM observes invalid '7/1' on printed meter change, while non-empty events sum to exact 2/4
+    t1_b2 = {
+        "state": {"time": {"status": "observed", "value": "7/1"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "q", "status": "rest", "notes": [], "notation_notes": []},
+                    {
+                        "start": 960,
+                        "duration": "e",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 5}],
+                        "notation_notes": [],
+                    },
+                    {
+                        "start": 1440,
+                        "duration": "s",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 5}],
+                        "notation_notes": [],
+                    },
+                    {
+                        "start": 1680,
+                        "duration": "s",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 5}],
+                        "notation_notes": [],
+                    },
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    rest_obs = {
+        "state": {},
+        "voices": [{"voice": 0, "events": [{"start": 0, "duration": "w", "status": "rest", "notes": []}]}],
+        "relations": [],
+    }
+
+    score = assemble_multitrack_observations_to_score(
+        tracks_items=[
+            [
+                MeasureOcrInput(observation=t1_b1, mode="both"),
+                MeasureOcrInput(observation=t1_b2, mode="both"),
+            ],
+            [
+                MeasureOcrInput(observation=rest_obs, mode="both", is_empty_tab=True),
+                MeasureOcrInput(observation=rest_obs, mode="both", is_empty_tab=True),
+            ],
+        ],
+        metadata=SongMetadata(title="Invalid Meter & Outgoing Tie Test"),
+        track_configs=[
+            TrackAssemblyConfig(name="Guitar 1", tuning_midi=parse_tuning("standard")),
+            TrackAssemblyConfig(name="Guitar 2", tuning_midi=parse_tuning("standard")),
+        ],
+    )
+    assert validate_score_for_tuxguitar(score) == []
+    # Bar 1 single chord expanded cleanly from 'q' to whole note (1 beat, no padded rests)
+    assert len(score.tracks[0].measures[0].beats) == 1
+    assert score.tracks[0].measures[0].beats[0].duration.value == 1
+    # Bar 2 inferred exact 2/4 from beat duration sum despite invalid '7/1'
+    assert score.measure_headers[1].time_signature.numerator == 2
+    assert score.measure_headers[1].time_signature.denominator == 4
+
+    # JSON parser tolerates markdown fences around fallback OCR output
+    parsed = ScoreOcrEngine._parse_json_object('```json\n{"state":{},"voices":[],"relations":[]}\n```')
+    assert parsed == {"state": {}, "voices": [], "relations": []}
+
+
+def test_both_mode_visual_beat_dots_override_misaligned_start_ticks() -> None:
+    """When VLM hallucinates extra dots AND miscomputes start ticks, visual notation dots win."""
+    obs = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "q.", "status": "normal", "notes": [{"string": 1, "fret": 0}]},
+                    {"start": 1440, "duration": "e.", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                    {"start": 1920, "duration": "e.", "status": "normal", "notes": [{"string": 1, "fret": 1}]},
+                    # VLM miscalculated 2640 + 720 as 3120 instead of 3360:
+                    {"start": 2640, "duration": "e.", "status": "normal", "notes": [{"string": 1, "fret": 0}]},
+                    {"start": 3120, "duration": "e.", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs,
+                mode="both",
+                visual_beat_dots=(True, False, True, True, False),
+            )
+        ],
+        metadata=SongMetadata(title="Visual Beat Dots Test"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+    durs = [(b.duration.value, b.duration.dotted) for b in score.tracks[0].measures[0].beats]
+    assert durs == [(4, True), (8, False), (8, True), (8, True), (8, False)]
+
+
+def test_both_mode_single_chord_whole_note_phantom_beat_removal_and_tie_recovery() -> None:
+    """Verify stemless whole-note & full-bar dotted-half phantom beats collapse while keeping real half+rest."""
+    from video_to_tg.ocr.multi_rest import BothModeVisualFeatures
+
+    # Bar 1 (4/4): stemless whole-note chord where VLM hallucinated phantom 16th + rest from tie arcs
+    obs_b1 = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "e",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 5},
+                            {"string": 2, "fret": 7},
+                            {"string": 3, "fret": 6},
+                        ],
+                    },
+                    {
+                        "start": 720,
+                        "duration": "s",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": None},
+                            {"string": 2, "fret": None},
+                            {"string": 3, "fret": 6},
+                        ],
+                    },
+                    {"start": 1440, "duration": "e", "status": "rest", "notes": []},
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": [0, 0, 0], "end": [0, 1, 0]},
+            {"kind": "tie", "start": [0, 0, 1], "end": [0, 1, 1]},
+        ],
+    }
+    # Bar 2 (4/4): tied whole-note continuation of Bar 1 (must recover all 3 cross-bar ties!)
+    obs_b2 = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 5},
+                            {"string": 2, "fret": 7},
+                            {"string": 3, "fret": 6},
+                        ],
+                    }
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": "left", "end": [0, 0, 0]},
+            {"kind": "tie", "start": "left", "end": [0, 0, 1]},
+            {"kind": "tie", "start": "left", "end": [0, 0, 2]},
+        ],
+    }
+    # Bar 3 (4/4): genuine half-note chord + half rest (must NOT collapse!)
+    obs_b3 = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "h", "status": "normal", "notes": [{"string": 1, "fret": 4}]},
+                    {"start": 1920, "duration": "h", "status": "rest", "notes": []},
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    # Bar 4 (3/4): dotted-half chord with phantom duplicate beat from tie arcs -> must collapse to single h.
+    obs_b4 = {
+        "state": {"time": {"status": "observed", "value": "3/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "h.", "status": "normal", "notes": [{"string": 1, "fret": 5}]},
+                    {"start": 1440, "duration": "e.", "status": "normal", "notes": [{"string": 1, "fret": 5}]},
+                ],
+            }
+        ],
+        "relations": [{"kind": "tie", "start": [0, 0, 0], "end": "right"}],
+    }
+
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs_b1,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,), tab_beat_count=1, notation_stem_count=0, has_right_notation_rest=False
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_b2,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,), tab_beat_count=1, notation_stem_count=0, has_right_notation_rest=False
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_b3,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,), tab_beat_count=1, notation_stem_count=1, has_right_notation_rest=True
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_b4,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(True,), tab_beat_count=1, notation_stem_count=1, has_right_notation_rest=False
+                ),
+            ),
+        ],
+        metadata=SongMetadata(title="Single-Chord Whole-Note Recovery Test"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+    ms = score.tracks[0].measures
+    # Bar 1 collapsed to single whole-note chord
+    assert len(ms[0].beats) == 1 and ms[0].beats[0].duration.value == 1
+    # Bar 2 recovered ALL 3 cross-barline ties cleanly!
+    assert [(n.string, n.fret, n.tied) for n in ms[1].beats[0].notes] == [
+        (1, 5, True),
+        (2, 7, True),
+        (3, 6, True),
+    ]
+    # Bar 3 preserved half-note + half-rest untouched
+    assert len(ms[2].beats) == 2 and ms[2].beats[0].duration.value == 2 and ms[2].beats[1].is_rest
+    # Bar 4 collapsed to single dotted-half chord in 3/4
+    assert len(ms[3].beats) == 1 and ms[3].beats[0].duration.value == 2 and ms[3].beats[0].duration.dotted
+
+
+def test_both_mode_incoming_cross_bar_tie_inherits_fret_on_parenthesized_digit_typo() -> None:
+    """An explicit incoming cross-bar tie in both mode inherits prev fret when '(5)' is misread as '6'."""
+    obs_prev = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 5},
+                            {"string": 2, "fret": 7},
+                            {"string": 3, "fret": 6},
+                            {"string": 4, "fret": 7},
+                            {"string": 5, "fret": 5},
+                        ],
+                    }
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": [0, 0, i], "end": "right"} for i in range(5)
+        ],
+    }
+    obs_next = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 5},
+                            {"string": 2, "fret": 7},
+                            {"string": 3, "fret": 6},
+                            {"string": 4, "fret": 7},
+                            {"string": 5, "fret": 6},  # Parenthesized '(5)' misread as '6'
+                        ],
+                    }
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": "left", "end": [0, 0, i]} for i in range(5)
+        ],
+    }
+
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(observation=obs_prev, mode="both"),
+            MeasureOcrInput(observation=obs_next, mode="both"),
+        ],
+        metadata=SongMetadata(title="Cross-Bar Tie Digit Typo Recovery"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+    m2_notes = score.tracks[0].measures[1].beats[0].notes
+    assert [(n.string, n.fret, n.tied) for n in m2_notes] == [
+        (1, 5, True),
+        (2, 7, True),
+        (3, 6, True),
+        (4, 7, True),
+        (5, 5, True),
+    ]
+
+
+def test_both_mode_let_ring_label_alignment_and_tg_exclusion(tmp_path: Path) -> None:
+    """Snap mis-indexed let_ring to the visually labeled beat in ScoreIR, and omit letRing from .tg when disabled."""
+    from video_to_tg.ocr.multi_rest import BothModeVisualFeatures
+
+    obs = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "q.",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 5}, {"string": 2, "fret": 7}],
+                    },
+                    {"start": 1440, "duration": "q", "status": "normal", "notes": [{"string": 2, "fret": 7}]},
+                    {"start": 2400, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 6}]},
+                    {"start": 2880, "duration": "e", "status": "normal", "notes": [{"string": 4, "fret": 7}]},
+                    {"start": 3360, "duration": "e", "status": "normal", "notes": [{"string": 2, "fret": 7}]},
+                ],
+            }
+        ],
+        # VLM shifted 'let' onto event 1 instead of event 0
+        "relations": [{"kind": "let", "start": [0, 1], "end": None, "voice": 0}],
+    }
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(True, False, False, False, False),
+                    tab_beat_count=5,
+                    notation_stem_count=5,
+                    has_right_notation_rest=False,
+                    above_tab_label_beat_indices=(0,),
+                ),
+            )
+        ],
+        metadata=SongMetadata(title="Let Ring Alignment Test"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+    b0, b1 = score.tracks[0].measures[0].beats[0], score.tracks[0].measures[0].beats[1]
+    # ScoreIR correctly attaches let_ring to beat 0 (not beat 1!)
+    assert all(n.effects.let_ring is True for n in b0.notes)
+    assert all(n.effects.let_ring is False for n in b1.notes)
+
+    # .tg output omits <letRing /> when include_let_ring=False
+    tg_path = tmp_path / "no_letring.tg"
+    write_tg(score, tg_path, include_let_ring=False)
+    rt = read_tg(tg_path)
+    assert validate_score_for_tuxguitar(rt) == []
+    assert all(
+        n.effects.let_ring is False
+        for m in rt.tracks[0].measures
+        for b in m.beats
+        for n in b.notes
+    )
+
+
+def test_both_mode_pm_span_visual_alignment() -> None:
+    """Visually align 'P.M. ----|' start/end beats in both mode, including triplets and leading rests."""
+    from video_to_tg.ocr.multi_rest import BothModeVisualFeatures
+
+    # Measure 1: 4 straight 8ths + 6 triplet 8ths; VLM shifted 'P.M. ----|' start from beat 4 to beat 5
+    obs_triplet = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                    {"start": 480, "duration": "e", "status": "normal", "notes": [{"string": 4, "fret": 3}]},
+                    {"start": 960, "duration": "e", "status": "normal", "notes": [{"string": 1, "fret": 0}]},
+                    {"start": 1440, "duration": "e", "status": "normal", "notes": [{"string": 2, "fret": 1}]},
+                    {"start": 1920, "duration": "e/3", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                    {"start": 2240, "duration": "e/3", "status": "normal", "notes": [{"string": 3, "fret": 0}]},
+                    {"start": 2560, "duration": "e/3", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                    {"start": 2880, "duration": "e/3", "status": "normal", "notes": [{"string": 2, "fret": 1}]},
+                    {"start": 3200, "duration": "e/3", "status": "normal", "notes": [{"string": 3, "fret": 3}]},
+                    {"start": 3520, "duration": "e/3", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                ],
+            }
+        ],
+        "relations": [{"kind": "pm", "start": [0, 5], "end": "right", "voice": 0}],
+    }
+
+    # Measure 2: leading 8th rest + 8 notes; VLM shifted 1st PM (+1) and missed 2nd PM dash extension
+    obs_rest_pm = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "e", "status": "rest", "notes": []},
+                    {"start": 480, "duration": "e", "status": "normal", "notes": [{"string": 4, "fret": 3}]},
+                    {"start": 960, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                    {"start": 1440, "duration": "s", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                    {"start": 1680, "duration": "s", "status": "normal", "notes": [{"string": 3, "fret": 3}]},
+                    {"start": 1920, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                    {"start": 2400, "duration": "e", "status": "normal", "notes": [{"string": 4, "fret": 3}]},
+                    {"start": 2880, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 0}]},
+                    {"start": 3360, "duration": "e", "status": "normal", "notes": [{"string": 1, "fret": 1}]},
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "pm", "start": [0, 2], "end": None, "voice": 0},
+            {"kind": "pm", "start": [0, 6], "end": None, "voice": 0},
+        ],
+    }
+
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs_triplet,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,) * 10,
+                    tab_beat_count=10,
+                    notation_stem_count=10,
+                    has_right_notation_rest=False,
+                    above_tab_label_beat_indices=(4,),
+                    above_tab_label_spans=((4, 9),),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_rest_pm,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,) * 8,
+                    tab_beat_count=8,
+                    notation_stem_count=8,
+                    has_right_notation_rest=False,
+                    above_tab_label_beat_indices=(0, 5),
+                    above_tab_label_spans=((0, 0), (5, 6)),
+                ),
+            ),
+        ],
+        metadata=SongMetadata(title="PM Span Alignment Test"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+
+    m1_pms = [b.notes[0].effects.palm_mute for b in score.tracks[0].measures[0].beats]
+    assert m1_pms == [False, False, False, False, True, True, True, True, True, True]
+
+    m2_beats = score.tracks[0].measures[1].beats
+    m2_pms = [b.notes[0].effects.palm_mute if b.notes else None for b in m2_beats]
+    assert m2_pms == [None, True, False, False, False, False, True, True, False]
+
+
+def test_both_mode_fade_in_verification_phantom_chord_drop_and_double_dotted_repair() -> None:
+    """Verify visual fade_in filtering, overflowing duplicate chord removal, and double-dotted repair."""
+    from video_to_tg.ocr.multi_rest import BothModeVisualFeatures
+    from video_to_tg.tg_io import read_tg, write_tg
+
+    # 1. Hallucinated 'fade' on a whole-note chord with no visual '<' hairpin -> cleared
+    obs_false_fade = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 4},
+                            {"string": 2, "fret": 5},
+                            {"string": 3, "fret": 6},
+                            {"string": 4, "fret": 6},
+                            {"string": 5, "fret": 4},
+                        ],
+                        "effects": ["chord:triangle-up", "fade"],
+                    }
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    # 2. Genuine 'fade' confirmed visually by fade_in_beat_indices=(0,) -> preserved
+    obs_true_fade = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "w",
+                        "status": "normal",
+                        "notes": [{"string": 1, "fret": 5}, {"string": 2, "fret": 7}],
+                        "effects": ["fade"],
+                    }
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    # 3. Overflowing phantom duplicate chord (h. + q_dup + q = 5 > 4) with visual 2 TAB beats & 2 stems
+    obs_phantom_dup = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "h.",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 0},
+                            {"string": 2, "fret": 3},
+                            {"string": 3, "fret": 2},
+                            {"string": 4, "fret": 3},
+                        ],
+                    },
+                    {
+                        "start": 240,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 3},
+                            {"string": 2, "fret": 3},
+                            {"string": 3, "fret": 2},
+                            {"string": 4, "fret": 3},
+                        ],
+                    },
+                    {
+                        "start": 360,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": 4, "fret": 3}],
+                    },
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    # 4. Double-dotted half + eighth misread as h. + e + phantom trailing rest(e)
+    obs_double_dotted = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "h.",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 0},
+                            {"string": 2, "fret": 1},
+                            {"string": 3, "fret": 2},
+                            {"string": 4, "fret": 3},
+                        ],
+                    },
+                    {
+                        "start": 240,
+                        "duration": "e",
+                        "status": "normal",
+                        "notes": [{"string": 3, "fret": 2}],
+                    },
+                    {"start": 720, "duration": "e", "status": "rest", "notes": []},
+                ],
+            }
+        ],
+        "relations": [],
+    }
+
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs_false_fade,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,),
+                    tab_beat_count=1,
+                    notation_stem_count=0,
+                    has_right_notation_rest=False,
+                    beat_dot_counts=(0,),
+                    has_trailing_notation_rest=False,
+                    fade_in_beat_indices=(),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_true_fade,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,),
+                    tab_beat_count=1,
+                    notation_stem_count=0,
+                    has_right_notation_rest=False,
+                    beat_dot_counts=(0,),
+                    has_trailing_notation_rest=False,
+                    fade_in_beat_indices=(0,),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_phantom_dup,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(True, False),
+                    tab_beat_count=2,
+                    notation_stem_count=2,
+                    has_right_notation_rest=True,
+                    beat_dot_counts=(1, 0),
+                    has_trailing_notation_rest=False,
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_double_dotted,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(True, False),
+                    tab_beat_count=2,
+                    notation_stem_count=1,
+                    has_right_notation_rest=True,
+                    beat_dot_counts=(2, 0),
+                    has_trailing_notation_rest=False,
+                ),
+            ),
+        ],
+        metadata=SongMetadata(title="Fade Phantom DoubleDot Test"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+
+    # 1. False fade cleared
+    assert all(not n.effects.fade_in for n in score.tracks[0].measures[0].beats[0].notes)
+    # 2. Genuine fade preserved
+    assert all(n.effects.fade_in for n in score.tracks[0].measures[1].beats[0].notes)
+    # 3. Phantom duplicate chord dropped -> dotted half + quarter
+    m3_beats = score.tracks[0].measures[2].beats
+    assert [(b.duration.value, b.duration.dotted, len(b.notes)) for b in m3_beats] == [
+        (2, True, 4),
+        (4, False, 1),
+    ]
+    # 4. Double-dotted half + eighth, phantom trailing rest dropped
+    m4_beats = score.tracks[0].measures[3].beats
+    assert [(b.duration.value, b.duration.dotted, b.duration.double_dotted, len(b.notes)) for b in m4_beats] == [
+        (2, False, True, 4),
+        (8, False, False, 1),
+    ]
+
+    # Verify TuxGuitar 2.0 roundtrip preserves doubleDotted and fadeIn cleanly
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as td:
+        tg_path = Path(td) / "test.tg"
+        write_tg(score, tg_path)
+        rt = read_tg(tg_path)
+        assert validate_score_for_tuxguitar(rt) == []
+        assert rt.tracks[0].measures[3].beats[0].duration.double_dotted is True
+        assert rt.tracks[0].measures[1].beats[0].notes[0].effects.fade_in is True
+        assert rt.tracks[0].measures[0].beats[0].notes[0].effects.fade_in is False
+
+
+def test_both_mode_hollow_notehead_null_rest_multivoice_dup_and_stroke_alignment() -> None:
+    """Verify hollow-notehead q->h promotion, trailing null-fret rest drop + tie preservation,
+    overflowing trailing duplicate chord drop, multi-voice tail recovery, and visual stroke alignment."""
+    from video_to_tg.ocr.multi_rest import BothModeVisualFeatures
+
+    chord_5 = [
+        {"string": 1, "fret": 5},
+        {"string": 2, "fret": 7},
+        {"string": 3, "fret": 6},
+        {"string": 4, "fret": 7},
+        {"string": 5, "fret": 5},
+    ]
+
+    # 1. Hollow dotted-half misread as dotted-quarter (q. + e(stacc) + R/8) + brush arrow on beat 0
+    obs_hollow_qdot = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "q.", "status": "normal", "notes": chord_5},
+                    {
+                        "start": 1440,
+                        "duration": "e",
+                        "status": "normal",
+                        "notes": chord_5,
+                        "notation_notes": [{"staff_position": 10, "effects": ["stacc"]}],
+                    },
+                    {"start": 1920, "duration": "e", "status": "rest", "notes": []},
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    # 2. Half rest + hollow half misread as q + phantom trailing all-null-fret event (must drop & promote to h)
+    obs_null_trail = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "h", "status": "rest", "notes": []},
+                    {"start": 1920, "duration": "q", "status": "normal", "notes": chord_5},
+                    {
+                        "start": None,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": None},
+                            {"string": 2, "fret": None},
+                            {"string": 3, "fret": None},
+                            {"string": 5, "fret": None},
+                        ],
+                    },
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    # 3. Incoming cross-bar tied chord from Measure 2 -> must tie all 5 notes now that Measure 2 ends on chord!
+    obs_tied_next = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "q", "status": "normal", "notes": chord_5},
+                    {
+                        "start": 960,
+                        "duration": "e",
+                        "status": "normal",
+                        "notes": chord_5,
+                        "effects": ["stroke_down"],  # misplaced stroke on beat 1 (visual says no arrow)
+                    },
+                    {"start": 1440, "duration": "e", "status": "rest", "notes": []},
+                    {"start": 1920, "duration": "h", "status": "rest", "notes": []},
+                ],
+            }
+        ],
+        "relations": [
+            {"kind": "tie", "start": "left", "end": [0, 0, 0], "voice": 0},
+            {"kind": "tie", "start": "left", "end": [0, 0, 2], "voice": 0},
+            {"kind": "tie", "start": "left", "end": [0, 0, 3], "voice": 0},
+        ],
+    }
+    # 4. Overflowing trailing duplicate chord after rest (h. + e + R/8 + e_dup = 4.5 > 4)
+    obs_dup_tail = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "h.", "status": "normal", "notes": chord_5},
+                    {"start": 240, "duration": "e", "status": "normal", "notes": chord_5},
+                    {"start": 720, "duration": "e", "status": "rest", "notes": []},
+                    {"start": 1200, "duration": "e", "status": "normal", "notes": chord_5},
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    # 5. Multi-voice split: voice 0 only has h., voice 1 has duplicated e + e + R/8
+    obs_multivoice = {
+        "state": {},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "h.", "status": "normal", "notes": chord_5},
+                ],
+            },
+            {
+                "voice": 1,
+                "events": [
+                    {"start": 0, "duration": "e", "status": "normal", "notes": chord_5},
+                    {"start": 480, "duration": "e", "status": "normal", "notes": chord_5},
+                    {"start": 960, "duration": "e", "status": "rest", "notes": []},
+                ],
+            },
+        ],
+        "relations": [],
+    }
+
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs_hollow_qdot,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(True, False),
+                    tab_beat_count=2,
+                    notation_stem_count=1,
+                    has_right_notation_rest=True,
+                    beat_dot_counts=(1, 0),
+                    has_trailing_notation_rest=True,
+                    beat_hollow_noteheads=(True, False),
+                    beat_stroke_directions=("down", ""),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_null_trail,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,),
+                    tab_beat_count=1,
+                    notation_stem_count=1,
+                    has_right_notation_rest=False,
+                    beat_dot_counts=(0,),
+                    has_trailing_notation_rest=False,
+                    beat_hollow_noteheads=(True,),
+                    beat_stroke_directions=("down",),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_tied_next,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False, False),
+                    tab_beat_count=2,
+                    notation_stem_count=2,
+                    has_right_notation_rest=True,
+                    beat_dot_counts=(0, 0),
+                    has_trailing_notation_rest=True,
+                    beat_hollow_noteheads=(False, False),
+                    beat_stroke_directions=("", ""),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_dup_tail,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(True, False),
+                    tab_beat_count=2,
+                    notation_stem_count=1,
+                    has_right_notation_rest=True,
+                    beat_dot_counts=(1, 0),
+                    has_trailing_notation_rest=True,
+                    beat_hollow_noteheads=(True, False),
+                    beat_stroke_directions=("down", ""),
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_multivoice,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(True, False),
+                    tab_beat_count=2,
+                    notation_stem_count=1,
+                    has_right_notation_rest=True,
+                    beat_dot_counts=(1, 0),
+                    has_trailing_notation_rest=True,
+                    beat_hollow_noteheads=(True, False),
+                    beat_stroke_directions=("down", ""),
+                ),
+            ),
+        ],
+        metadata=SongMetadata(title="Hollow NullRest Multivoice Stroke Test"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+
+    # 1. Dotted half + staccato eighth + eighth rest, stroke on beat 0
+    m1 = score.tracks[0].measures[0].beats
+    assert [(b.duration.value, b.duration.dotted, b.is_rest) for b in m1] == [
+        (2, True, False),
+        (8, False, False),
+        (8, False, True),
+    ]
+    assert m1[0].stroke is not None and m1[0].stroke.direction == "down"
+    assert m1[1].stroke is None and all(n.effects.staccato for n in m1[1].notes)
+
+    # 2. Half rest + half chord with downstroke (phantom trailing null-fret rest dropped)
+    m2 = score.tracks[0].measures[1].beats
+    assert [(b.duration.value, b.is_rest) for b in m2] == [(2, True), (2, False)]
+    assert m2[1].stroke is not None and m2[1].stroke.direction == "down"
+
+    # 3. Beat 0 tied across barline on all 5 notes; misplaced stroke on beat 1 stripped
+    m3 = score.tracks[0].measures[2].beats
+    assert all(n.tied for n in m3[0].notes)
+    assert m3[1].stroke is None
+
+    # 4. Duplicate trailing chord dropped -> dotted half + eighth + eighth rest
+    m4 = score.tracks[0].measures[3].beats
+    assert [(b.duration.value, b.duration.dotted, b.is_rest) for b in m4] == [
+        (2, True, False),
+        (8, False, False),
+        (8, False, True),
+    ]
+
+    # 5. Multi-voice tail recovered -> dotted half + eighth + eighth rest
+    m5 = score.tracks[0].measures[4].beats
+    assert [(b.duration.value, b.duration.dotted, b.is_rest) for b in m5] == [
+        (2, True, False),
+        (8, False, False),
+        (8, False, True),
+    ]
+
+
+

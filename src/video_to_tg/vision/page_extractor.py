@@ -35,6 +35,8 @@ class PageSegment:
     # Exact leftward pixel shift relative to previous PageSegment (>0 if step-scrolled left, None if disjoint)
     scroll_dx_from_prev: float | None = None
     scroll_match_score: float = 0.0
+    # Optional per-frame 1D yellow-highlight column profile (ts, float32[W]) for playback-order repeat tracking
+    yellow_profiles: list[tuple[float, np.ndarray]] = field(default_factory=list)
 
 
 def _edge_signature(roi_bgr: np.ndarray) -> np.ndarray:
@@ -100,32 +102,43 @@ def find_step_scroll_dx_candidates(
     if cur_clean_bgr.shape[:2] != (h, w) or w < 200:
         return []
 
+    # Downscale tall multi-track panels by 2x so template matching stays <10ms per transition
+    scale = 0.5 if h > 320 else 1.0
+    if scale < 1.0:
+        sw, sh = max(200, int(round(w * scale))), max(60, int(round(h * scale)))
+        p_img = cv2.resize(prev_clean_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+        c_img = cv2.resize(cur_clean_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+    else:
+        sw, sh = w, h
+        p_img, c_img = prev_clean_bgr, cur_clean_bgr
+
     # Use Sobel-X edge maps (invariant to yellow active-bar tint differences!)
-    g_prev = cv2.cvtColor(prev_clean_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    g_cur = cv2.cvtColor(cur_clean_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    g_prev = cv2.cvtColor(p_img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    g_cur = cv2.cvtColor(c_img, cv2.COLOR_BGR2GRAY).astype(np.float32)
     e_prev = np.abs(cv2.Sobel(g_prev, cv2.CV_32F, 1, 0, ksize=3))
     e_cur = np.abs(cv2.Sobel(g_cur, cv2.CV_32F, 1, 0, ksize=3))
     e_prev[e_prev < 18.0] = 0.0
     e_cur[e_cur < 18.0] = 0.0
 
     # Include header/bar-numbers + staff + stems so bar numbers/annotations help disambiguate riffs
-    y0, y1 = int(h * 0.02), int(h * 0.92)
+    y0, y1 = int(sh * 0.02), int(sh * 0.92)
     ep = e_prev[y0:y1, :]
     ec = e_cur[y0:y1, :]
 
     raw_peaks: list[tuple[float, float]] = []
-    nms_radius = max(55, int(round(w * 0.045)))
+    nms_radius = max(28, int(round(sw * 0.045)))
+    scaled_min_dx = min_dx * scale
 
     for x_src_frac, tw_frac in ((0.06, 0.24), (0.04, 0.34), (0.14, 0.22), (0.02, 0.18)):
-        x_src = int(round(w * x_src_frac))
-        tw = int(round(w * tw_frac))
-        if x_src + tw >= w - 40 or tw < 80:
+        x_src = int(round(sw * x_src_frac))
+        tw = int(round(sw * tw_frac))
+        if x_src + tw >= sw - int(round(40 * scale)) or tw < int(round(80 * scale)):
             continue
         tmpl = ec[:, x_src : x_src + tw]
         if float(np.std(tmpl)) < 4.0:
             continue
-        search_x0 = x_src + int(round(min_dx))
-        if w - search_x0 <= tw:
+        search_x0 = x_src + int(round(scaled_min_dx))
+        if sw - search_x0 <= tw:
             continue
         search = ep[:, search_x0:]
         res = cv2.matchTemplate(search, tmpl, cv2.TM_CCOEFF_NORMED)
@@ -152,14 +165,16 @@ def find_step_scroll_dx_candidates(
     # Merge nearby peaks across templates (keeping highest match score) and verify full overlap
     raw_peaks.sort(key=lambda item: item[1], reverse=True)
     merged: list[tuple[float, float]] = []
+    merge_tol = 35.0 * scale
+    min_ov_w = int(round(140 * scale))
     for cand_dx, val in raw_peaks:
-        if any(abs(cand_dx - ex_dx) <= 35.0 for ex_dx, _ in merged):
+        if any(abs(cand_dx - ex_dx) <= merge_tol for ex_dx, _ in merged):
             continue
         dx_i = int(round(cand_dx))
-        ov_w = w - dx_i
-        if ov_w < 140:
+        ov_w = sw - dx_i
+        if ov_w < min_ov_w:
             continue
-        a = ep[:, dx_i:w]
+        a = ep[:, dx_i:sw]
         b = ec[:, :ov_w]
         na = float(np.linalg.norm(a))
         nb = float(np.linalg.norm(b))
@@ -168,7 +183,7 @@ def find_step_scroll_dx_candidates(
             # Combine template peak and full-overlap cosine similarity so true full-screen
             # overlaps decisively outscore single-bar repeating-riff aliases.
             combined = 0.5 * val + 0.5 * ov_cos
-            merged.append((cand_dx, combined))
+            merged.append((cand_dx / scale, combined))
 
     merged.sort(key=lambda item: item[1], reverse=True)
     return merged
@@ -205,8 +220,22 @@ def _build_clean_page_and_cursors(
     page_index: int,
     timestamps: list[float],
     frames: list[np.ndarray],
+    capture_yellow_profiles: bool = False,
 ) -> PageSegment:
     """Erase moving playhead via temporal median and track sharp vertical playhead X per frame."""
+    yellow_profs: list[tuple[float, np.ndarray]] = []
+    if capture_yellow_profiles and frames:
+        fh = frames[0].shape[0]
+        yy0, yy1 = int(fh * 0.12), int(fh * 0.90)
+        for ts, fr in zip(timestamps, frames):
+            band = fr[yy0:yy1, :, :]
+            # Yellow active-measure highlight has high R & G and lower B relative to white/gray background
+            b = band[:, :, 0].astype(np.float32)
+            g = band[:, :, 1].astype(np.float32)
+            r = band[:, :, 2].astype(np.float32)
+            col_y = (0.5 * (r + g) - b).mean(axis=0).astype(np.float32)
+            yellow_profs.append((ts, col_y))
+
     if len(frames) == 1:
         return PageSegment(
             page_index=page_index,
@@ -215,6 +244,7 @@ def _build_clean_page_and_cursors(
             clean_image=frames[0].copy(),
             cursor_samples=[],
             frame_count=1,
+            yellow_profiles=yellow_profs,
         )
 
     # Use odd-sized subsample up to 25 frames so median picks a TRUE pixel (never a 50/50 ghost average!)
@@ -262,6 +292,7 @@ def _build_clean_page_and_cursors(
         clean_image=clean_bgr,
         cursor_samples=cursors,
         frame_count=len(frames),
+        yellow_profiles=yellow_profs,
     )
 
 
@@ -270,6 +301,7 @@ def extract_tab_pages(
     roi: tuple[int, int, int, int],
     sample_fps: float = 4.0,
     min_page_frames: int = 2,
+    capture_yellow_profiles: bool = False,
 ) -> list[PageSegment]:
     """Extract deduplicated clean TAB screens, cursor tracks, and exact scroll_dx between screens."""
     segments: list[PageSegment] = []
@@ -291,7 +323,14 @@ def extract_tab_pages(
         assert hanning_win is not None
         if _screen_changed(anchor_sig, sig, hanning_win):
             if len(cur_frames) >= min_page_frames:
-                segments.append(_build_clean_page_and_cursors(len(segments), cur_ts, cur_frames))
+                segments.append(
+                    _build_clean_page_and_cursors(
+                        len(segments),
+                        cur_ts,
+                        cur_frames,
+                        capture_yellow_profiles=capture_yellow_profiles,
+                    )
+                )
             anchor_sig = sig
             cur_ts = [ts]
             cur_frames = [crop]
@@ -300,7 +339,14 @@ def extract_tab_pages(
             cur_frames.append(crop)
 
     if len(cur_frames) >= max(1, min_page_frames if segments else 1):
-        segments.append(_build_clean_page_and_cursors(len(segments), cur_ts, cur_frames))
+        segments.append(
+            _build_clean_page_and_cursors(
+                len(segments),
+                cur_ts,
+                cur_frames,
+                capture_yellow_profiles=capture_yellow_profiles,
+            )
+        )
 
     # Compute exact horizontal scroll displacement dx between consecutive clean screens.
     # Two-pass disambiguation: collect all local correlation peaks per transition, estimate the

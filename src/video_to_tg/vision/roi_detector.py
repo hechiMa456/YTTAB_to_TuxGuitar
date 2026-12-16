@@ -12,6 +12,7 @@ from video_to_tg.media.video_reader import VideoReader
 
 ThemePolarity = Literal["light", "dark"]
 ProgressionMode = Literal["page", "scroll"]
+StaffMode = Literal["tab", "both"]
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,38 @@ class TabRoiResult:
     line_spacing: float
     theme: ThemePolarity
     confidence: float
+
+
+@dataclass(frozen=True)
+class TrackStaffGeometry:
+    """Detected vertical layout of one guitar track (6-line TAB plus optional paired 5-line notation)."""
+
+    track_index: int
+    tab_string_ys: list[float]  # full-frame Y coordinates of the TAB strings
+    tab_line_spacing: float
+    notation_line_ys: list[float] | None  # full-frame Y coordinates of 5-line notation staff if present
+    notation_line_spacing: float | None
+    y_min: int  # full-frame top crop Y for this track
+    y_max: int  # full-frame bottom crop Y for this track
+    mode: StaffMode
+
+
+@dataclass(frozen=True)
+class ScoreLayoutResult:
+    """Full score panel ROI and ordered list of vertically stacked guitar tracks."""
+
+    full_roi: tuple[int, int, int, int]  # (x, y, w, h) spanning all tracks
+    tracks: list[TrackStaffGeometry]
+    theme: ThemePolarity
+    confidence: float
+
+    @property
+    def is_multitrack(self) -> bool:
+        return len(self.tracks) > 1
+
+    @property
+    def has_notation(self) -> bool:
+        return any(t.mode == "both" for t in self.tracks)
 
 
 def _extract_line_rows_from_map(
@@ -377,6 +410,293 @@ def detect_tab_roi(
         line_spacing=med_sp,
         theme=top[0].theme,
         confidence=best_conf,
+    )
+
+
+def _find_all_string_groups(
+    lines: list[tuple[float, float, int, int]],
+    frame_gray: np.ndarray,
+    expected_theme: ThemePolarity,
+    target_strings: int = 6,
+    min_conf: float = 0.55,
+    max_groups: int = 6,
+) -> list[tuple[list[tuple[float, float, int, int]], float, float]]:
+    """Iteratively extract all non-overlapping *target_strings* horizontal staff groups."""
+    rem = list(lines)
+    found: list[tuple[list[tuple[float, float, int, int]], float, float]] = []
+    for _ in range(max_groups):
+        if len(rem) < target_strings:
+            break
+        res = _find_best_string_group(
+            rem,
+            frame_gray=frame_gray,
+            expected_theme=expected_theme,
+            target_strings=target_strings,
+        )
+        if res is None:
+            break
+        grp, sp, conf = res
+        if conf < min_conf:
+            break
+        found.append((grp, sp, conf))
+        y_lo = grp[0][0] - sp * 1.1
+        y_hi = grp[-1][0] + sp * 1.1
+        rem = [item for item in rem if item[0] < y_lo or item[0] > y_hi]
+    found.sort(key=lambda item: item[0][0][0])
+    return found
+
+
+def detect_score_layout_from_frame(
+    frame_bgr: np.ndarray,
+    num_strings: int = 6,
+) -> ScoreLayoutResult | None:
+    """Detect all vertically stacked guitar TAB tracks (and paired 5-line notation staves) in one frame."""
+    h, w = frame_bgr.shape[:2]
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    light_lines, dark_lines = _find_horizontal_line_rows_both_polarities(gray, min_run_ratio=0.16)
+
+    light_tabs = _find_all_string_groups(light_lines, gray, "light", target_strings=num_strings)
+    dark_tabs = _find_all_string_groups(dark_lines, gray, "dark", target_strings=num_strings)
+
+    if not light_tabs and not dark_tabs:
+        return None
+
+    light_score = sum(c for _, _, c in light_tabs)
+    dark_score = sum(c for _, _, c in dark_tabs)
+    if light_score >= dark_score:
+        tab_groups = light_tabs
+        all_lines = light_lines
+        theme: ThemePolarity = "light"
+    else:
+        tab_groups = dark_tabs
+        all_lines = dark_lines
+        theme = "dark"
+
+    # Keep only TAB groups with consistent line spacing (within 40% of the strongest group's spacing)
+    best_sp = max(tab_groups, key=lambda g: g[2])[1]
+    tab_groups = [g for g in tab_groups if 0.65 * best_sp <= g[1] <= 1.45 * best_sp]
+    if not tab_groups:
+        return None
+
+    x_min = max(0, min(g[2] for grp, _, _ in tab_groups for g in grp) - int(round(best_sp * 0.6)))
+    x_max = min(w, max(g[3] for grp, _, _ in tab_groups for g in grp) + int(round(best_sp * 0.6)))
+    if (x_max - x_min) >= w * 0.92:
+        x_min, x_max = 0, w
+
+    # Pair each TAB staff with an optional 5-line standard notation staff directly above it
+    raw_tracks: list[tuple[list[float], float, list[float] | None, float | None]] = []
+    for ti, (tgrp, tsp, _tconf) in enumerate(tab_groups):
+        tab_ys = [float(g[0]) for g in tgrp]
+        prev_tab_bot = tab_groups[ti - 1][0][-1][0] + tsp * 0.8 if ti > 0 else max(0.0, tab_ys[0] - tsp * 15.0)
+        above_lines = [
+            item
+            for item in all_lines
+            if prev_tab_bot < item[0] < (tab_ys[0] - tsp * 1.4)
+        ]
+        not_res = _find_best_string_group(
+            above_lines,
+            frame_gray=gray,
+            expected_theme=theme,
+            target_strings=5,
+        )
+        not_ys: list[float] | None = None
+        not_sp: float | None = None
+        if not_res is not None:
+            ngrp, nsp, nconf = not_res
+            if nconf >= 0.55 and (0.45 * tsp <= nsp <= 1.15 * tsp):
+                not_ys = [float(g[0]) for g in ngrp]
+                not_sp = float(nsp)
+        raw_tracks.append((tab_ys, float(tsp), not_ys, not_sp))
+
+    # Compute clean vertical bounds per track without bleeding into video or neighbor tracks
+    tracks: list[TrackStaffGeometry] = []
+    n_tracks = len(raw_tracks)
+    for ti, (tab_ys, tsp, not_ys, not_sp) in enumerate(raw_tracks):
+        mode: StaffMode = "both" if not_ys is not None else "tab"
+        top_ref_ys = not_ys if not_ys is not None else tab_ys
+        top_ref_sp = not_sp if not_sp is not None else tsp
+
+        if n_tracks == 1 and mode == "tab":
+            y_min, y_max = _refine_tab_vertical_bounds(gray, tab_ys, tsp, x_min, x_max, theme)
+        else:
+            if ti == 0:
+                # Walk upward from top_ref_ys[0] inside the uniform score panel background,
+                # allowing generous headroom (~6..9 notation spacings) for ledger lines,
+                # multi-bar rest counts ("16", "4"), bar numbers, and volta brackets.
+                panel_y0, _ = _refine_tab_vertical_bounds(
+                    gray,
+                    top_ref_ys,
+                    max(tsp, top_ref_sp * 2.0),
+                    x_min,
+                    x_max,
+                    theme,
+                )
+                desired_top = max(0, int(round(top_ref_ys[0] - max(tsp * 5.2, top_ref_sp * 7.5))))
+                y_min = max(panel_y0, desired_top)
+            else:
+                prev_tab_bot = raw_tracks[ti - 1][0][-1]
+                gap = top_ref_ys[0] - prev_tab_bot
+                # Give ~68% of inter-track whitespace to the lower track's upper headroom (ledger lines, P.M., Capo)
+                y_min = int(round(prev_tab_bot + gap * 0.32))
+
+            if ti == n_tracks - 1:
+                _, y_max = _refine_tab_vertical_bounds(gray, tab_ys, tsp, x_min, x_max, theme)
+                y_max = min(h, max(y_max, int(round(tab_ys[-1] + tsp * 2.4))))
+            else:
+                next_top = raw_tracks[ti + 1][2][0] if raw_tracks[ti + 1][2] is not None else raw_tracks[ti + 1][0][0]
+                gap = next_top - tab_ys[-1]
+                y_max = int(round(tab_ys[-1] + gap * 0.32))
+
+        tracks.append(
+            TrackStaffGeometry(
+                track_index=ti,
+                tab_string_ys=tab_ys,
+                tab_line_spacing=tsp,
+                notation_line_ys=not_ys,
+                notation_line_spacing=not_sp,
+                y_min=max(0, y_min),
+                y_max=min(h, max(y_min + 20, y_max)),
+                mode=mode,
+            )
+        )
+
+    full_y0 = min(t.y_min for t in tracks)
+    full_y1 = max(t.y_max for t in tracks)
+    avg_conf = float(np.mean([c for _, _, c in tab_groups]))
+    return ScoreLayoutResult(
+        full_roi=(x_min, full_y0, max(1, x_max - x_min), max(1, full_y1 - full_y0)),
+        tracks=tracks,
+        theme=theme,
+        confidence=avg_conf,
+    )
+
+
+def detect_score_layout(
+    reader: VideoReader,
+    num_strings: int = 6,
+    manual_roi: tuple[int, int, int, int] | None = None,
+) -> ScoreLayoutResult:
+    """Detect full score panel ROI and all vertically stacked tracks across sampled video frames.
+
+    When a single TAB-only track is detected (the classic Song 1 / Song 2 layout), preserves the
+    exact ``detect_tab_roi`` rectangle for 100% backward compatibility.
+    """
+    if manual_roi is not None:
+        tab_res = detect_tab_roi(reader, num_strings=num_strings, manual_roi=manual_roi)
+        rx, ry, rw, rh = tab_res.roi
+        return ScoreLayoutResult(
+            full_roi=tab_res.roi,
+            tracks=[
+                TrackStaffGeometry(
+                    track_index=0,
+                    tab_string_ys=list(tab_res.string_ys_in_frame),
+                    tab_line_spacing=tab_res.line_spacing,
+                    notation_line_ys=None,
+                    notation_line_spacing=None,
+                    y_min=ry,
+                    y_max=ry + rh,
+                    mode="tab",
+                )
+            ],
+            theme=tab_res.theme,
+            confidence=tab_res.confidence,
+        )
+
+    samples = reader.sample_uniform(count=12)
+    if not samples:
+        raise RuntimeError("No readable frames found in video.")
+
+    layouts: list[ScoreLayoutResult] = []
+    for _, frame in samples:
+        res = detect_score_layout_from_frame(frame, num_strings=num_strings)
+        if res is not None:
+            layouts.append(res)
+
+    if not layouts:
+        raise RuntimeError(
+            "Failed to auto-detect a 6-string TAB region. "
+            "Please specify the TAB rectangle manually with --roi x,y,w,h."
+        )
+
+    # Choose the dominant track count (preferring higher track count on tie so full-system frames win)
+    counts: dict[int, int] = {}
+    for lay in layouts:
+        counts[len(lay.tracks)] = counts.get(len(lay.tracks), 0) + 1
+    best_n_tracks = max(counts, key=lambda k: (counts[k], k))
+    matching = [lay for lay in layouts if len(lay.tracks) == best_n_tracks]
+
+    # Single-track TAB-only: delegate to detect_tab_roi for exact backward compatibility
+    has_any_notation = sum(1 for lay in matching if lay.has_notation) >= max(1, len(matching) // 2)
+    if best_n_tracks == 1 and not has_any_notation:
+        tab_res = detect_tab_roi(reader, num_strings=num_strings, manual_roi=None)
+        rx, ry, rw, rh = tab_res.roi
+        return ScoreLayoutResult(
+            full_roi=tab_res.roi,
+            tracks=[
+                TrackStaffGeometry(
+                    track_index=0,
+                    tab_string_ys=list(tab_res.string_ys_in_frame),
+                    tab_line_spacing=tab_res.line_spacing,
+                    notation_line_ys=None,
+                    notation_line_spacing=None,
+                    y_min=ry,
+                    y_max=ry + rh,
+                    mode="tab",
+                )
+            ],
+            theme=tab_res.theme,
+            confidence=tab_res.confidence,
+        )
+
+    # Aggregate geometry across frames matching the dominant track count
+    agg_tracks: list[TrackStaffGeometry] = []
+    for ti in range(best_n_tracks):
+        t_list = [lay.tracks[ti] for lay in matching]
+        med_tab_ys = [
+            float(np.median([t.tab_string_ys[s] for t in t_list]))
+            for s in range(num_strings)
+        ]
+        med_tab_sp = float(np.median([t.tab_line_spacing for t in t_list]))
+        with_not = [t for t in t_list if t.notation_line_ys is not None and t.notation_line_spacing is not None]
+        if len(with_not) >= max(1, len(t_list) // 2):
+            med_not_ys: list[float] | None = [
+                float(np.median([t.notation_line_ys[k] for t in with_not if t.notation_line_ys is not None]))
+                for k in range(5)
+            ]
+            med_not_sp: float | None = float(
+                np.median([t.notation_line_spacing for t in with_not if t.notation_line_spacing is not None])
+            )
+            t_mode: StaffMode = "both"
+            y_src = with_not
+        else:
+            med_not_ys = None
+            med_not_sp = None
+            t_mode = "tab"
+            y_src = t_list
+        agg_tracks.append(
+            TrackStaffGeometry(
+                track_index=ti,
+                tab_string_ys=med_tab_ys,
+                tab_line_spacing=med_tab_sp,
+                notation_line_ys=med_not_ys,
+                notation_line_spacing=med_not_sp,
+                y_min=int(round(float(np.median([t.y_min for t in y_src])))),
+                y_max=int(round(float(np.median([t.y_max for t in y_src])))),
+                mode=t_mode,
+            )
+        )
+
+    rx = int(round(float(np.median([lay.full_roi[0] for lay in matching]))))
+    rw = int(round(float(np.median([lay.full_roi[2] for lay in matching]))))
+    full_y0 = min(t.y_min for t in agg_tracks)
+    full_y1 = max(t.y_max for t in agg_tracks)
+    theme = matching[0].theme
+    conf = float(np.mean([lay.confidence for lay in matching]))
+    return ScoreLayoutResult(
+        full_roi=(rx, full_y0, rw, max(1, full_y1 - full_y0)),
+        tracks=agg_tracks,
+        theme=theme,
+        confidence=conf,
     )
 
 

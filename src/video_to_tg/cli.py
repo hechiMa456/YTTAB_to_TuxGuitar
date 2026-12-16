@@ -96,10 +96,20 @@ def main(
         "--include-chords",
         help="Include printed chord symbols detected above the TAB staff (off by default to avoid false positives).",
     ),
+    include_let_ring: bool = typer.Option(
+        False,
+        "--include-let-ring",
+        help="Write letRing note effects into the .tg file (off by default; still preserved in score_ir.json).",
+    ),
     max_fret: int = typer.Option(
         24,
         "--max-fret",
         help="Maximum valid fret number (default 24; higher OCR hallucinations are dropped with a warning).",
+    ),
+    capo: Optional[str] = typer.Option(
+        None,
+        "--capo",
+        help="Optional per-track Capo override (e.g. '0,4' or '4'); frets shift to real-fret notation + 'Capo N' text.",
     ),
     cache_dir: Optional[Path] = typer.Option(
         None,
@@ -111,7 +121,7 @@ def main(
     if from_ir is not None:
         score = ScoreIR.load_json(from_ir)
         tg_path = output if output.suffix.lower() == ".tg" else output / f"{from_ir.stem}.tg"
-        write_tg(score, tg_path)
+        write_tg(score, tg_path, include_let_ring=include_let_ring)
         console.print(f"[green]Generated TuxGuitar 2.0 file:[/green] {tg_path}")
         return
 
@@ -129,6 +139,14 @@ def main(
             raise typer.Exit(code=2)
         roi_tuple = (parts[0], parts[1], parts[2], parts[3])
 
+    capo_list: list[int] | None = None
+    if capo:
+        try:
+            capo_list = [int(p.strip()) for p in capo.split(",") if p.strip() != ""]
+        except ValueError:
+            console.print("[red]Error:[/red] --capo must be comma-separated integers (e.g. 0,4)")
+            raise typer.Exit(code=2)
+
     cfg = PipelineConfig(
         source=source,
         output_dir=output,
@@ -145,7 +163,9 @@ def main(
         llama_server=llama_server,
         parallel=parallel,
         include_chords=include_chords,
+        include_let_ring=include_let_ring,
         max_fret=max_fret,
+        capo=capo_list,
     )
     result = run_pipeline(cfg)
     console.print(f"[green]Done![/green] TG: {result.tg_path}")

@@ -25,7 +25,13 @@ from video_to_tg.debug.review_html import generate_review_html
 from video_to_tg.ir.schema import SongMetadata
 from video_to_tg.ir.tuning import parse_tuning
 from video_to_tg.ocr.bend_detector import detect_visual_bends_in_crop
-from video_to_tg.ocr.observation_adapter import MeasureOcrInput, assemble_observations_to_score
+from video_to_tg.ocr.multi_rest import BothModeVisualFeatures, detect_both_mode_visual_features
+from video_to_tg.ocr.observation_adapter import (
+    MeasureOcrInput,
+    TrackAssemblyConfig,
+    assemble_multitrack_observations_to_score,
+    assemble_observations_to_score,
+)
 from video_to_tg.ocr.symbol_helpers import (
     detect_visual_stroke_arrows_in_crop,
     detect_visual_ties_in_crop,
@@ -67,9 +73,162 @@ def _fmt_measure(m_dict: dict) -> str:
                     tag += "(S)"
                 if ef.get("tremolo_picking"):
                     tag += f"(TR{ef['tremolo_picking']})"
+                if ef.get("harmonic"):
+                    tag += "(NH)"
+                if ef.get("let_ring"):
+                    tag += "(LR)"
+                if ef.get("palm_mute"):
+                    tag += "(PM)"
+                if ef.get("fade_in"):
+                    tag += "(FI)"
                 ns.append(f"S{n['string']}:{n['fret']}{tag}")
-            parts.append("[" + ",".join(ns) + f"]/{ds}")
+            st_tag = ""
+            if b.get("stroke") and b["stroke"].get("direction") in ("down", "up"):
+                st_tag = "(SD)" if b["stroke"]["direction"] == "down" else "(SU)"
+            parts.append("[" + ",".join(ns) + f"]/{ds}{st_tag}")
     return " ".join(parts)
+
+
+def _replay_multitrack(
+    out_dir: Path,
+    raw: dict,
+    old_ir: dict | None,
+    meta: SongMetadata,
+    bars: list[int] | None,
+    update: bool,
+) -> tuple[int, int]:
+    """Replay a multitrack_v1 raw_observations.json directory and diff all tracks & time signatures."""
+    tracks_raw = raw.get("tracks", [])
+    bpm = float(raw.get("bpm", 120.0))
+    include_chords = bool(raw.get("include_chords", False))
+    max_fret = int(raw.get("max_fret", 24))
+
+    tracks_items: list[list[MeasureOcrInput]] = []
+    per_track_relpaths: list[list[str | None]] = []
+    track_configs: list[TrackAssemblyConfig] = []
+    colors = [(255, 0, 0), (0, 128, 255), (0, 180, 80), (200, 100, 255)]
+
+    feats_cache: dict[str, BothModeVisualFeatures | None] = {}
+    for ti, tr in enumerate(tracks_raw):
+        t_mode = tr.get("mode", "both")
+        t_items: list[MeasureOcrInput] = []
+        t_rels: list[str | None] = []
+        for entry in tr.get("measures", []):
+            rel = entry.get("crop_relpath")
+            t_rels.append(rel)
+            is_emp = bool(entry.get("is_empty_tab", False))
+            vis_feats: BothModeVisualFeatures | None = None
+            if t_mode == "both" and not is_emp and rel:
+                if rel not in feats_cache:
+                    img_bgr = cv2.imread(str(out_dir / "debug" / rel))
+                    feats_cache[rel] = (
+                        detect_both_mode_visual_features(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
+                        if img_bgr is not None
+                        else None
+                    )
+                vis_feats = feats_cache[rel]
+            obs = entry.get("observation") or {
+                "state": {},
+                "voices": [{"voice": 0, "events": [{"start": 0, "duration": "w", "status": "rest", "notes": []}]}],
+                "relations": [],
+            }
+            t_items.append(
+                MeasureOcrInput(
+                    observation=obs,
+                    source_start_sec=entry.get("start_sec"),
+                    source_end_sec=entry.get("end_sec"),
+                    crop_image_name=rel,
+                    mode=t_mode,
+                    is_empty_tab=is_emp,
+                    visual_both_features=vis_feats,
+                )
+            )
+        tracks_items.append(t_items)
+        per_track_relpaths.append(t_rels)
+        track_configs.append(
+            TrackAssemblyConfig(
+                name=str(tr.get("name") or f"Guitar {ti + 1}"),
+                tuning_midi=list(tr.get("tuning_midi") or parse_tuning("standard")),
+                capo=int(tr.get("capo", 0)),
+                max_fret=max_fret,
+                color=colors[ti % len(colors)],
+                channel_program=29,
+                channel_name=f"Electric Guitar {ti + 1}",
+            )
+        )
+
+    score = assemble_multitrack_observations_to_score(
+        tracks_items=tracks_items,
+        metadata=meta,
+        track_configs=track_configs,
+        bpm=bpm,
+        include_chords=include_chords,
+    )
+
+    ir_errs = validate_score_for_tuxguitar(score)
+    with tempfile.TemporaryDirectory() as td:
+        tmp_tg = Path(td) / "roundtrip.tg"
+        write_tg(score, tmp_tg, include_let_ring=False)
+        tg_errs = validate_score_for_tuxguitar(read_tg(tmp_tg))
+
+    total = len(score.measure_headers)
+    print(
+        f"=== {out_dir} ({total} measures, {len(score.tracks)} tracks) "
+        f"| IR errors: {len(ir_errs)} | TG errors: {len(tg_errs)} ==="
+    )
+    if ir_errs or tg_errs:
+        for err in ir_errs + tg_errs:
+            print(f"  ERROR: {err}")
+        raise SystemExit(1)
+
+    new_ir = json.loads(score.model_dump_json())
+
+    def _fmt_bar_all_tracks(ir_dict: dict, bar_i: int) -> str:
+        hdr = ir_dict["measure_headers"][bar_i]
+        ts = hdr["time_signature"]
+        ts_s = f"{ts['numerator']}/{ts['denominator']}"
+        parts = [f"[{ts_s}]"]
+        for ti, tr in enumerate(ir_dict["tracks"]):
+            parts.append(f"T{ti + 1}:{_fmt_measure(tr['measures'][bar_i])}")
+        return " | ".join(parts)
+
+    if bars:
+        print("  Requested bars:")
+        for bnum in bars:
+            if 1 <= bnum <= total:
+                print(f"    Bar {bnum:3d}: {_fmt_bar_all_tracks(new_ir, bnum - 1)}")
+
+    changed = 0
+    if old_ir is not None and len(old_ir.get("tracks", [])) == len(new_ir["tracks"]):
+        n_cmp = min(len(old_ir["measure_headers"]), len(new_ir["measure_headers"]))
+        for i in range(n_cmp):
+            s_old = _fmt_bar_all_tracks(old_ir, i)
+            s_new = _fmt_bar_all_tracks(new_ir, i)
+            if s_old != s_new:
+                changed += 1
+                print(f"  DIFF Bar {i + 1:3d}:")
+                print(f"    OLD: {s_old}")
+                print(f"    NEW: {s_new}")
+        print(f"  Changed bars vs saved score_ir.json: {changed}/{total}")
+
+    if update:
+        ir_path = out_dir / "score_ir.json"
+        tg_files = list(out_dir.glob("*.tg"))
+        tg_path = tg_files[0] if tg_files else (out_dir / "output.tg")
+        write_tg(score, tg_path, include_let_ring=False)
+        score.save_json(ir_path)
+        generate_review_html(
+            score=score,
+            debug_dir=out_dir / "debug",
+            measure_image_relpaths=per_track_relpaths[0],
+            per_track_image_relpaths=per_track_relpaths,
+            mode="page",
+            theme="light",
+            using_gpu=True,
+        )
+        print(f"  Updated: {tg_path}, {ir_path}, {out_dir / 'debug' / 'review.html'}")
+
+    return total, changed
 
 
 def replay_directory(
@@ -90,6 +249,9 @@ def replay_directory(
         if old_ir and "metadata" in old_ir
         else SongMetadata(title=out_dir.name)
     )
+
+    if isinstance(raw, dict) and raw.get("format") == "multitrack_v1":
+        return _replay_multitrack(out_dir, raw, old_ir, meta, bars, update)
 
     items: list[MeasureOcrInput] = []
     relpaths: list[str] = []
@@ -136,7 +298,7 @@ def replay_directory(
     ir_errs = validate_score_for_tuxguitar(score)
     with tempfile.TemporaryDirectory() as td:
         tmp_tg = Path(td) / "roundtrip.tg"
-        write_tg(score, tmp_tg)
+        write_tg(score, tmp_tg, include_let_ring=False)
         tg_errs = validate_score_for_tuxguitar(read_tg(tmp_tg))
 
     total = len(score.measure_headers)

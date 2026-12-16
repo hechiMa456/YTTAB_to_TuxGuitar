@@ -46,6 +46,8 @@ def _render_ascii_tab(measure: TrackMeasureIR, num_strings: int = 6) -> str:
         else:
             for n in beat.notes:
                 lbl = "X" if n.effects.dead_note else str(n.fret)
+                if n.effects.harmonic is not None:
+                    lbl = f"<{lbl}>"
                 if n.tied:
                     lbl = f"({lbl})"
                 if n.effects.hammer:
@@ -57,7 +59,8 @@ def _render_ascii_tab(measure: TrackMeasureIR, num_strings: int = 6) -> str:
                 if n.effects.vibrato:
                     lbl += "~"
                 cell_map[n.string] = lbl
-        cols.append((dur_str, cell_map, chord_str))
+        label_top = chord_str or (beat.text or "")
+        cols.append((dur_str, cell_map, label_top))
 
     col_widths = [
         max(3, len(dur), len(ch), *(len(v) for v in cmap.values())) + 1
@@ -89,26 +92,41 @@ def generate_review_html(
     mode: str,
     theme: str,
     using_gpu: bool,
+    per_track_image_relpaths: list[list[str | None]] | None = None,
 ) -> Path:
     """Write ``debug/review.html`` showing each cropped measure PNG next to recognized TAB & rhythm."""
     debug_dir.mkdir(parents=True, exist_ok=True)
-    track = score.tracks[0]
-    num_strings = len(track.strings)
+    tracks = score.tracks
+    n_tracks = len(tracks)
     total_bars = len(score.measure_headers)
-    total_notes = sum(len(b.notes) for m in track.measures for b in m.beats)
+    total_notes = sum(len(b.notes) for tr in tracks for m in tr.measures for b in m.beats)
+
+    if per_track_image_relpaths is None:
+        per_track_image_relpaths = [measure_image_relpaths] + [[None] * total_bars for _ in range(max(0, n_tracks - 1))]
 
     rows_html: list[str] = []
     for idx, header in enumerate(score.measure_headers):
-        measure = track.measures[idx] if idx < len(track.measures) else TrackMeasureIR()
-        rel_img = measure_image_relpaths[idx] if idx < len(measure_image_relpaths) else None
-        img_tag = (
-            f'<img src="{html.escape(rel_img)}" alt="Bar {header.number}" loading="lazy">'
-            if rel_img
-            else '<div class="no-img">No crop image</div>'
-        )
-        ascii_tab = html.escape(_render_ascii_tab(measure, num_strings=num_strings))
         ts_str = f"{header.time_signature.numerator}/{header.time_signature.denominator}"
-        warns = list(dict.fromkeys(header.warnings + measure.warnings))
+        all_warns: list[str] = list(header.warnings)
+        crops_blocks: list[str] = []
+        tabs_blocks: list[str] = []
+
+        for ti, tr in enumerate(tracks):
+            measure = tr.measures[idx] if idx < len(tr.measures) else TrackMeasureIR()
+            all_warns.extend(measure.warnings)
+            rel_list = per_track_image_relpaths[ti] if ti < len(per_track_image_relpaths) else []
+            rel_img = rel_list[idx] if idx < len(rel_list) else None
+            prefix = f'<div class="tr-lbl">{html.escape(tr.name)}</div>' if n_tracks > 1 else ""
+            if rel_img:
+                crops_blocks.append(
+                    f'{prefix}<img src="{html.escape(rel_img)}" alt="T{ti + 1} Bar {header.number}" loading="lazy">'
+                )
+            else:
+                crops_blocks.append(f'{prefix}<div class="no-img">No crop image</div>')
+            ascii_tab = html.escape(_render_ascii_tab(measure, num_strings=len(tr.strings)))
+            tabs_blocks.append(f"{prefix}<pre>{ascii_tab}</pre>")
+
+        warns = list(dict.fromkeys(all_warns))
         warn_html = (
             f'<div class="warn">{html.escape("; ".join(warns))}</div>'
             if warns
@@ -122,14 +140,15 @@ def generate_review_html(
                 <div class="sub">{ts_str} · {_fmt_time(header.source_start_sec)}</div>
                 {warn_html}
               </td>
-              <td class="crop">{img_tag}</td>
-              <td class="tab"><pre>{ascii_tab}</pre></td>
+              <td class="crop">{"".join(crops_blocks)}</td>
+              <td class="tab">{"".join(tabs_blocks)}</td>
             </tr>
             """
         )
 
     title = html.escape(score.metadata.title or "Untitled")
-    accel = "AMD RX 7600 Vulkan GPU" if using_gpu else "CPU"
+    accel = "GPU" if using_gpu else "CPU"
+    track = tracks[0]
     page_html = f"""<!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -147,8 +166,9 @@ def generate_review_html(
   .bar-num {{ font-weight: 700; font-size: 15px; color: #7cc4ff; }}
   .sub {{ font-size: 12px; color: #9aa4b4; margin-top: 4px; }}
   .warn {{ font-size: 11px; color: #ff8e72; margin-top: 6px; }}
-  td.crop img {{ max-width: 560px; max-height: 220px; background: #fff; border-radius: 4px; display: block; }}
-  td.tab pre {{ margin: 0; font-family: "Consolas", "Cascadia Mono", monospace; font-size: 13px; line-height: 1.35; color: #d8f3dc; overflow-x: auto; }}
+  .tr-lbl {{ font-size: 11px; font-weight: 600; color: #9ec5fe; margin: 6px 0 3px 0; }}
+  td.crop img {{ max-width: 560px; max-height: 240px; background: #fff; border-radius: 4px; display: block; margin-bottom: 6px; }}
+  td.tab pre {{ margin: 0 0 8px 0; font-family: "Consolas", "Cascadia Mono", monospace; font-size: 13px; line-height: 1.35; color: #d8f3dc; overflow-x: auto; }}
 </style>
 </head>
 <body>
@@ -156,6 +176,7 @@ def generate_review_html(
   <div class="summary">
     Engine: <b>GuitarOCR ({accel})</b> |
     Mode/Theme: <b>{html.escape(mode)} / {html.escape(theme)}</b> |
+    Tracks: <b>{n_tracks}</b> |
     Tuning: <b>{html.escape(format_tuning(track.strings))}</b> |
     Bars: <b>{total_bars}</b> |
     Notes: <b>{total_notes}</b>

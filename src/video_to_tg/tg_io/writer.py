@@ -99,7 +99,12 @@ def _write_measure_header(parent: ET.Element, header: MeasureHeaderIR) -> None:
         _sub(node, "lineBreak")
 
 
-def _write_note(parent: ET.Element, note: NoteIR, prev_velocity: int | None) -> None:
+def _write_note(
+    parent: ET.Element,
+    note: NoteIR,
+    prev_velocity: int | None,
+    include_let_ring: bool = True,
+) -> None:
     attrs: dict[str, str] = {
         "value": str(note.fret),
         "string": str(note.string),
@@ -137,7 +142,7 @@ def _write_note(parent: ET.Element, note: NoteIR, prev_velocity: int | None) -> 
         _sub(node, "popping")
     if eff.fade_in:
         _sub(node, "fadeIn")
-    if eff.let_ring:
+    if eff.let_ring and include_let_ring:
         _sub(node, "letRing")
     if eff.bend:
         bend_node = _sub(node, "bend")
@@ -169,7 +174,13 @@ def _write_note(parent: ET.Element, note: NoteIR, prev_velocity: int | None) -> 
         _sub(node, "alternativeEnharmonic")
 
 
-def _write_beat(parent: ET.Element, beat: BeatIR, precise_start: int, num_strings: int) -> None:
+def _write_beat(
+    parent: ET.Element,
+    beat: BeatIR,
+    precise_start: int,
+    num_strings: int,
+    include_let_ring: bool = True,
+) -> None:
     node = _sub(parent, "TGBeat")
     _sub(node, "preciseStart", str(precise_start))
 
@@ -224,7 +235,7 @@ def _write_beat(parent: ET.Element, beat: BeatIR, precise_start: int, num_string
 
     prev_vel: int | None = None
     for note in effective_notes:
-        _write_note(v0, note, prev_vel)
+        _write_note(v0, note, prev_vel, include_let_ring=include_let_ring)
         prev_vel = note.velocity
 
     # Remaining unused voices (TuxGuitar writes MAX_VOICES = 2 voices per beat)
@@ -238,6 +249,7 @@ def _write_track(
     track: TrackIR,
     headers: list[MeasureHeaderIR],
     measure_starts: list[int],
+    include_let_ring: bool = True,
 ) -> None:
     track_attrs: dict[str, str] = {}
     if not track.is_percussion:
@@ -282,7 +294,7 @@ def _write_track(
         if not beats:
             # Emit a single rest beat so the measure is always structurally valid
             rest_beat = BeatIR(duration=DurationIR(value=1), is_rest=True)
-            _write_beat(m_node, rest_beat, m_start, num_strings)
+            _write_beat(m_node, rest_beat, m_start, num_strings, include_let_ring=include_let_ring)
             continue
 
         cur_precise = m_start
@@ -290,11 +302,15 @@ def _write_track(
         for beat in beats:
             # Clamp inside measure to guarantee valid monotonic preciseStart
             beat_start = min(cur_precise, m_end - 1)
-            _write_beat(m_node, beat, beat_start, num_strings)
+            _write_beat(m_node, beat, beat_start, num_strings, include_let_ring=include_let_ring)
             cur_precise += duration_to_precise(beat.duration)
 
 
-def build_content_xml(score: ScoreIR, sanitize: bool = True) -> bytes:
+def build_content_xml(
+    score: ScoreIR,
+    sanitize: bool = True,
+    include_let_ring: bool = True,
+) -> bytes:
     """Serialize *score* into TuxGuitar 2.0 ``content.xml`` UTF-8 bytes.
 
     When *sanitize* is True (default), automatically fits every measure's voice duration to its
@@ -342,16 +358,22 @@ def build_content_xml(score: ScoreIR, sanitize: bool = True) -> bytes:
         acc += measure_precise_length(header)
 
     for track in score.tracks:
-        _write_track(song, track, score.measure_headers, measure_starts)
+        _write_track(
+            song,
+            track,
+            score.measure_headers,
+            measure_starts,
+            include_let_ring=include_let_ring,
+        )
 
     xml_body = ET.tostring(root, encoding="utf-8", xml_declaration=False)
     header_bytes = b'<?xml version="1.0" encoding="UTF-8" standalone="no"?>'
     return header_bytes + xml_body
 
 
-def write_tg_bytes(score: ScoreIR) -> bytes:
+def write_tg_bytes(score: ScoreIR, include_let_ring: bool = True) -> bytes:
     """Serialize *score* into in-memory TuxGuitar 2.0 ``.tg`` archive bytes."""
-    content_xml = build_content_xml(score)
+    content_xml = build_content_xml(score, include_let_ring=include_let_ring)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(VERSION_FILE_NAME, VERSION_TEXT.encode("utf-8"))
@@ -359,9 +381,9 @@ def write_tg_bytes(score: ScoreIR) -> bytes:
     return buf.getvalue()
 
 
-def write_tg(score: ScoreIR, output_path: str | Path) -> Path:
+def write_tg(score: ScoreIR, output_path: str | Path, include_let_ring: bool = True) -> Path:
     """Write *score* to a TuxGuitar 2.0 ``.tg`` file on disk."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(write_tg_bytes(score))
+    out.write_bytes(write_tg_bytes(score, include_let_ring=include_let_ring))
     return out
