@@ -3494,6 +3494,67 @@ def test_both_mode_overflow_strum_dead_note_rescue_and_trailing_rest_protection(
     assert b2[1].is_rest and b2[1].duration.value == 4
 
 
+def test_postprocess_pipeline_trace_and_disable_pass() -> None:
+    """Verify MEASURE_PASSES trace_sink recording and disabled_passes A/B ablation."""
+    from video_to_tg.ocr.both_features import BothModeVisualFeatures
+    from video_to_tg.ocr.observation_adapter import (
+        KNOWN_PASS_NAMES,
+        MEASURE_PASSES,
+        PassTraceEntry,
+    )
+
+    assert len(MEASURE_PASSES) == len(KNOWN_PASS_NAMES)
+    assert "both_brushing_dead_notes" in KNOWN_PASS_NAMES
+
+    obs = {
+        "state": {"time": {"status": "observed", "value": "2/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "q", "status": "rest", "notes": []},
+                    {
+                        "start": 960,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": None, "fret": None} for _ in range(4)],
+                    },
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    feat = BothModeVisualFeatures(
+        beat_dots=(False,),
+        tab_beat_count=1,
+        notation_stem_count=1,
+        has_right_notation_rest=False,
+        beat_dead_note_strings=((1, 2, 3, 4, 5, 6),),
+    )
+
+    traces: list[PassTraceEntry] = []
+    score_on = assemble_observations_to_score(
+        items=[MeasureOcrInput(observation=obs, mode="both", visual_both_features=feat)],
+        metadata=SongMetadata(title="Trace On"),
+        tuning_midi=parse_tuning("standard"),
+        trace_sink=traces,
+    )
+    assert any(t.pass_name == "both_brushing_dead_notes" for t in traces)
+    assert not score_on.tracks[0].measures[0].beats[1].is_rest
+
+    traces_off: list[PassTraceEntry] = []
+    score_off = assemble_observations_to_score(
+        items=[MeasureOcrInput(observation=obs, mode="both", visual_both_features=feat)],
+        metadata=SongMetadata(title="Trace Off"),
+        tuning_midi=parse_tuning("standard"),
+        disabled_passes={"both_brushing_dead_notes"},
+        trace_sink=traces_off,
+    )
+    assert not any(t.pass_name == "both_brushing_dead_notes" for t in traces_off)
+    assert score_off.tracks[0].measures[0].beats[1].is_rest
+
+
+
 
 
 

@@ -18,16 +18,26 @@ src/video_to_tg/
 │   ├── assets.py              # モデル・llama-server 自動取得（CUDA / Vulkan / CPU）
 │   ├── layout_onnx.py         # PP-DocLayoutV3 (ONNX DirectML/CPU) による小節検出
 │   ├── llama_engine.py        # GuitarOCR GGUF 推論（CUDA 自動優先 → Vulkan → CPU）
-│   ├── symbol_helpers.py      # OpenCV 視覚検証（X/0、ステム、タイ弧、トレモロ、ストローク）
+│   ├── symbol_helpers.py      # OpenCV 視覚検証（TAB単段：X/0、ステム、タイ弧、トレモロ、ストローク）
 │   ├── bend_detector.py       # OpenCV チョーキング矢印検出（複数矢印・全音既定・1/2判別）
 │   ├── bar_number.py          # 印刷小節番号 OCR
-│   └── observation_adapter.py # Observation JSON + OpenCV 視覚検証 → ScoreIR 統合
+│   ├── multi_rest.py          # 複数小節休符・カポ・空TAB判定（both_features.py を再エクスポート）
+│   ├── both_features.py       # 五線譜＋TAB ('both'モード) 用 OpenCV 視覚特徴抽出（機能別小関数群）
+│   ├── observation_adapter.py # 互換ファサード（実体は ocr/postprocess/ へ委譲）
+│   └── postprocess/           # Observation JSON + OpenCV 視覚検証 → ScoreIR パス分割パイプライン
+│       ├── context.py         # MeasureOcrInput / MeasureContext / OpenSpanState / PassTraceEntry
+│       ├── parser.py          # 音価・エフェクト・弦重複解消・プライマリ声部イベント解析
+│       ├── relations.py       # タイ・ハンマリング・スライド・P.M.・let ring・隠れフレット解決
+│       ├── tab_passes.py      # TAB単段向け視覚検証・チョーキング・トレモロ・ステム整合パス
+│       ├── both_passes.py     # 五線譜＋TAB ('both') 向け視覚検証・重複除去・音価修復パス
+│       ├── pipeline.py        # 明示的パス順序レジストリ (MEASURE_PASSES)＋トレース/無効化フック
+│       └── multitrack.py      # マルチトラック拍子合意形成・カポ実フレット展開
 ├── ir/                        # ScoreIR / チューニング / 同期スキーマ
 ├── tg_io/                     # TuxGuitar 2.0 バイナリ読み書き・バリデータ・サニタイザ
 ├── rhythm/                    # 音声ビート解析・同期ポイント生成（--with-sync）
 └── debug/                     # review.html・低信頼度レポート生成
 scripts/
-└── replay_diff.py             # 既存曲の高速リプレイ（約2秒）＆全小節差分チェックツール
+└── replay_diff.py             # 既存曲の高速リプレイ・差分チェック・パストレース (--trace / --disable-pass)
 tests/                         # pytest ユニットテスト群
 ```
 
@@ -54,6 +64,8 @@ tests/                         # pytest ユニットテスト群
 
 ### Step 1: 編集前に実データで根本原因を計測する
 - 推測で閾値を緩めない。必ず対象小節の `out_*/debug/measures/bar_XXXX.png`、`out_*/debug/raw_observations.json`、`out_*/score_ir.json`、および OpenCV の実測特徴量を確認してから設計する。
+- `uv run python scripts/replay_diff.py out_song3 --bars <小節番号> --trace` を使い、**どのパスが小節を書き換えたか**を先に特定する（特定パスの影響を切り分けたい場合は `--disable-pass <pass_name>` で A/B 比較できる）。
+- 新規ルールは既存の巨大関数に追記せず、`ocr/postprocess/` の適切なモジュールに独立パス関数として追加し、`pipeline.py` の `MEASURE_PASSES` へ明示登録する。
 - 条件は可能な限り狭く厳密に絞る（例：1対1ステム整合が成立している場合のみ適用、拍X座標で局所照合、密集和音のみ対象など）。
 
 ### Step 2: 既存曲すべてに対して全小節差分チェックを実行する（必須）
@@ -98,15 +110,20 @@ uv run pytest -q
 uv run video-to-tg "<YouTube URL or local mp4>" -o out_song --debug --parallel 4
 
 # 既存曲に対するリプレイ＆全小節差分チェック（2秒）
-uv run python scripts/replay_diff.py out_song1 out_song2
+uv run python scripts/replay_diff.py out_song1 out_song2 out_song3
 
-# 特定小節の変換結果を確認
-uv run python scripts/replay_diff.py out_song2 --bars 33 39 43 135 139 149 150
+# 特定小節の変換結果と発火パス履歴（トレース）を確認
+uv run python scripts/replay_diff.py out_song3 --bars 147 215 216 --trace
+
+# 登録済みパス一覧の確認 / 特定パスを無効化して A/B 実験
+uv run python scripts/replay_diff.py --list-passes
+uv run python scripts/replay_diff.py out_song3 --bars 216 --disable-pass both_visual_x_rescue
 
 # 検証OK後にローカルの .tg / score_ir.json / review.html を更新
-uv run python scripts/replay_diff.py out_song2 --update
+uv run python scripts/replay_diff.py out_song3 --update
 ```
 
 ### 参考検証曲（ローカル回帰チェック用）
 - Song 1: `https://youtu.be/a0-QtASVz-k`（200小節・カッティング `X`・スタッカート・`1/2` チョーキング・トレモロ等を網羅）
 - Song 2: `https://youtu.be/UQUXI68p2Lw`（221小節・開放弦 `0` vs `X`・複数ユニゾンチョーキング・三連符・跨小節和音タイ・2分音符ステム等を網羅）
+- Song 3: `https://youtu.be/fl7fIwfLc7k`（234小節・2トラック・`both` モード・カポ・リピート展開・変拍子・波線ストローク・`PH <N>`・複付点・16分2桁オクターブ＋`X` を網羅）

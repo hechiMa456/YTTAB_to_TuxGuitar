@@ -6,8 +6,10 @@ validates TuxGuitar 2.0 round-trip integrity (0 errors), and prints EVERY measur
 changed compared to the saved ``<out_dir>/score_ir.json``.
 
 Usage:
-    uv run python scripts/replay_diff.py out_song1 out_song2
-    uv run python scripts/replay_diff.py out_song2 --bars 33 39 43 135 139
+    uv run python scripts/replay_diff.py out_song1 out_song2 out_song3
+    uv run python scripts/replay_diff.py out_song3 --bars 147 215 216 --trace
+    uv run python scripts/replay_diff.py out_song3 --disable-pass both_visual_x_rescue
+    uv run python scripts/replay_diff.py --list-passes
     uv run python scripts/replay_diff.py out_song2 --update
 """
 
@@ -31,7 +33,10 @@ from video_to_tg.ocr.multi_rest import (
     detect_is_empty_tab_in_both_crop_auto,
 )
 from video_to_tg.ocr.observation_adapter import (
+    KNOWN_PASS_NAMES,
+    MEASURE_PASSES,
     MeasureOcrInput,
+    PassTraceEntry,
     TrackAssemblyConfig,
     assemble_multitrack_observations_to_score,
     assemble_observations_to_score,
@@ -95,6 +100,31 @@ def _fmt_measure(m_dict: dict) -> str:
     return " ".join(parts)
 
 
+def _print_traces(
+    traces: list[PassTraceEntry],
+    target_bars: set[int] | None,
+    multitrack: bool,
+) -> None:
+    filtered = [t for t in traces if target_bars is None or t.bar_number in target_bars]
+    if not filtered:
+        print("  Trace: (no pass mutations recorded for selected bars)")
+        return
+    print("  Pass trace:")
+    by_bar_track: dict[tuple[int, int], list[PassTraceEntry]] = {}
+    for entry in filtered:
+        by_bar_track.setdefault((entry.bar_number, entry.track_index), []).append(entry)
+    for (bar_num, t_idx), entries in sorted(by_bar_track.items()):
+        hdr = f"Bar {bar_num:3d} T{t_idx + 1}" if multitrack else f"Bar {bar_num:3d}"
+        print(f"    {hdr}:")
+        for e in entries:
+            if e.before == "<raw>":
+                print(f"      [{e.pass_name}] {e.after}")
+            else:
+                print(f"      [{e.pass_name}]")
+                print(f"        before: {e.before}")
+                print(f"        after : {e.after}")
+
+
 def _replay_multitrack(
     out_dir: Path,
     raw: dict,
@@ -102,6 +132,8 @@ def _replay_multitrack(
     meta: SongMetadata,
     bars: list[int] | None,
     update: bool,
+    trace: bool = False,
+    disabled_passes: set[str] | None = None,
 ) -> tuple[int, int]:
     """Replay a multitrack_v1 raw_observations.json directory and diff all tracks & time signatures."""
     tracks_raw = raw.get("tracks", [])
@@ -173,12 +205,15 @@ def _replay_multitrack(
             )
         )
 
+    trace_sink: list[PassTraceEntry] | None = [] if trace else None
     score = assemble_multitrack_observations_to_score(
         tracks_items=tracks_items,
         metadata=meta,
         track_configs=track_configs,
         bpm=bpm,
         include_chords=include_chords,
+        disabled_passes=disabled_passes,
+        trace_sink=trace_sink,
     )
 
     ir_errs = validate_score_for_tuxguitar(score)
@@ -215,6 +250,7 @@ def _replay_multitrack(
                 print(f"    Bar {bnum:3d}: {_fmt_bar_all_tracks(new_ir, bnum - 1)}")
 
     changed = 0
+    changed_bars: set[int] = set()
     if old_ir is not None and len(old_ir.get("tracks", [])) == len(new_ir["tracks"]):
         n_cmp = min(len(old_ir["measure_headers"]), len(new_ir["measure_headers"]))
         for i in range(n_cmp):
@@ -222,10 +258,15 @@ def _replay_multitrack(
             s_new = _fmt_bar_all_tracks(new_ir, i)
             if s_old != s_new:
                 changed += 1
+                changed_bars.add(i + 1)
                 print(f"  DIFF Bar {i + 1:3d}:")
                 print(f"    OLD: {s_old}")
                 print(f"    NEW: {s_new}")
         print(f"  Changed bars vs saved score_ir.json: {changed}/{total}")
+
+    if trace_sink is not None:
+        target_bars = set(bars) if bars else (changed_bars if changed_bars else None)
+        _print_traces(trace_sink, target_bars, multitrack=True)
 
     if update:
         ir_path = out_dir / "score_ir.json"
@@ -251,6 +292,8 @@ def replay_directory(
     out_dir: Path,
     bars: list[int] | None = None,
     update: bool = False,
+    trace: bool = False,
+    disabled_passes: set[str] | None = None,
 ) -> tuple[int, int]:
     """Replay one debug output directory and return (total_measures, changed_measures)."""
     raw_path = out_dir / "debug" / "raw_observations.json"
@@ -267,7 +310,16 @@ def replay_directory(
     )
 
     if isinstance(raw, dict) and raw.get("format") == "multitrack_v1":
-        return _replay_multitrack(out_dir, raw, old_ir, meta, bars, update)
+        return _replay_multitrack(
+            out_dir,
+            raw,
+            old_ir,
+            meta,
+            bars,
+            update,
+            trace=trace,
+            disabled_passes=disabled_passes,
+        )
 
     items: list[MeasureOcrInput] = []
     relpaths: list[str] = []
@@ -303,11 +355,14 @@ def replay_directory(
             )
         )
 
+    trace_sink: list[PassTraceEntry] | None = [] if trace else None
     score = assemble_observations_to_score(
         items=items,
         metadata=meta,
         tuning_midi=parse_tuning("standard"),
         bpm=120.0,
+        disabled_passes=disabled_passes,
+        trace_sink=trace_sink,
     )
 
     # Validate both IR and TuxGuitar 2.0 binary round-trip
@@ -334,6 +389,7 @@ def replay_directory(
                 print(f"    Bar {bnum:3d}: {_fmt_measure(new_measures[bnum - 1])}")
 
     changed = 0
+    changed_bars: set[int] = set()
     if old_ir is not None:
         old_measures = old_ir["tracks"][0]["measures"]
         for i in range(min(len(old_measures), len(new_measures))):
@@ -341,10 +397,15 @@ def replay_directory(
             s_new = _fmt_measure(new_measures[i])
             if s_old != s_new:
                 changed += 1
+                changed_bars.add(i + 1)
                 print(f"  DIFF Bar {i + 1:3d}:")
                 print(f"    OLD: {s_old}")
                 print(f"    NEW: {s_new}")
         print(f"  Changed bars vs saved score_ir.json: {changed}/{total}")
+
+    if trace_sink is not None:
+        target_bars = set(bars) if bars else (changed_bars if changed_bars else None)
+        _print_traces(trace_sink, target_bars, multitrack=False)
 
     if update:
         tg_files = list(out_dir.glob("*.tg"))
@@ -366,13 +427,51 @@ def replay_directory(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Replay OCR observations and diff against saved score_ir.json.")
-    parser.add_argument("dirs", nargs="+", type=Path, help="Output directories containing debug/raw_observations.json")
+    parser.add_argument("dirs", nargs="*", type=Path, help="Output directories containing debug/raw_observations.json")
     parser.add_argument("--bars", nargs="*", type=int, default=None, help="Optional 1-based bar numbers to display")
     parser.add_argument("--update", action="store_true", help="Overwrite *.tg, score_ir.json, and debug/review.html")
+    parser.add_argument(
+        "--trace",
+        action="store_true",
+        help="Print every post-processing pass that mutated beats (scoped to --bars or changed bars)",
+    )
+    parser.add_argument(
+        "--disable-pass",
+        nargs="+",
+        default=None,
+        metavar="PASS",
+        help="Disable one or more named passes from MEASURE_PASSES for A/B ablation",
+    )
+    parser.add_argument(
+        "--list-passes",
+        action="store_true",
+        help="List all registered post-processing pass names in execution order and exit",
+    )
     args = parser.parse_args()
 
+    if args.list_passes:
+        for idx, (name, _) in enumerate(MEASURE_PASSES, 1):
+            print(f"{idx:2d}. {name}")
+        return 0
+
+    if not args.dirs:
+        parser.error("Provide at least one output directory (or use --list-passes).")
+
+    disabled: set[str] | None = None
+    if args.disable_pass:
+        unknown = [p for p in args.disable_pass if p not in KNOWN_PASS_NAMES]
+        if unknown:
+            parser.error(f"Unknown pass name(s): {', '.join(unknown)}. Run --list-passes to inspect valid names.")
+        disabled = set(args.disable_pass)
+
     for d in args.dirs:
-        replay_directory(d, bars=args.bars, update=args.update)
+        replay_directory(
+            d,
+            bars=args.bars,
+            update=args.update,
+            trace=args.trace,
+            disabled_passes=disabled,
+        )
     return 0
 
 
