@@ -563,6 +563,8 @@ def assemble_observations_to_score(
         null_fret_notes: set[tuple[int, int]] = set()
         # Track events whose raw notes were explicit dead notes ('x'), never hidden-fret ties
         explicit_dead_evs: set[int] = set()
+        # Track non-rest events that became empty rests solely because every raw note had string=None/invalid
+        dropped_invalid_string_beat_ids: set[int] = set()
         meas_ticks_for_x = max(1, cur_ts.measure_ticks())
         cum_parsed_precise = 0
 
@@ -697,6 +699,11 @@ def assemble_observations_to_score(
                     start_tick_in_measure=start_tick,
                     confidence=0.95,
                 )
+                if len(notes) == 0 and any(
+                    isinstance(rn, dict) and not isinstance(rn.get("string"), int)
+                    for rn in disambig_notes
+                ):
+                    dropped_invalid_string_beat_ids.add(id(beat))
 
             for ev_eff in ev.get("effects") or []:
                 if isinstance(ev_eff, str):
@@ -1858,30 +1865,121 @@ def assemble_observations_to_score(
         # 2. Repair inconsistent event durations using exact start-tick deltas when start ticks form
         #    an exact partition of the measure into standard musical durations.
         if item.mode == "both" and beats:
+            vb_feat = item.visual_both_features
+            # 0-dead. Recover dead-note ('X') brushing chords when VLM emitted status="normal"
+            #         events with string=null notes (causing them to collapse into phantom rests)
+            #         and OpenCV visually confirms 'X' glyphs aligned 1:1 on the TAB beat columns.
+            if (
+                dropped_invalid_string_beat_ids
+                and vb_feat is not None
+                and vb_feat.beat_dead_note_strings
+                and not item.is_empty_tab
+            ):
+                cand_nr_bis_dead = [
+                    bi
+                    for bi, b in enumerate(beats)
+                    if (not b.is_rest and b.notes) or id(b) in dropped_invalid_string_beat_ids
+                ]
+                if (
+                    len(cand_nr_bis_dead) == len(vb_feat.beat_dead_note_strings)
+                    and len(cand_nr_bis_dead) == vb_feat.tab_beat_count
+                ):
+                    for nr_i, bi in enumerate(cand_nr_bis_dead):
+                        b_dead = beats[bi]
+                        dead_strs = [
+                            s for s in vb_feat.beat_dead_note_strings[nr_i] if 1 <= s <= num_strings
+                        ]
+                        if id(b_dead) in dropped_invalid_string_beat_ids and dead_strs:
+                            b_dead.is_rest = False
+                            b_dead.notes = [
+                                NoteIR(
+                                    string=s,
+                                    fret=0,
+                                    effects=NoteEffectIR(dead_note=True),
+                                    confidence=0.92,
+                                )
+                                for s in dead_strs
+                            ]
+
+            # 0-pre. Tied full-measure whole-note continuation recovery:
+            #        If a non-empty 'both' bar was misclassified as a single full-bar rest despite
+            #        visually containing a single hollow-notehead TAB column with no right-side rest,
+            #        no brush stroke arrow, and incoming cross-bar tie arcs on the 5-line notation
+            #        staff, recover the tied continuation chord from the previous measure's last beat.
+            if (
+                vb_feat is not None
+                and not item.is_empty_tab
+                and len(beats) == 1
+                and beats[0].is_rest
+                and vb_feat.tab_beat_count == 1
+                and vb_feat.beat_hollow_noteheads == (True,)
+                and not vb_feat.has_right_notation_rest
+                and vb_feat.has_left_notation_tie_arcs
+                and (not vb_feat.beat_stroke_directions or vb_feat.beat_stroke_directions == ("",))
+                and open_state.last_beat_notes_by_string
+            ):
+                prev_non_dead = sorted(
+                    (s, f)
+                    for s, (f, is_dead) in open_state.last_beat_notes_by_string.items()
+                    if not is_dead
+                )
+                full_tie_parts = decompose_precise_duration(meas_precise_len)
+                if (
+                    len(prev_non_dead) >= 2
+                    and len(full_tie_parts) == 1
+                    and duration_to_precise(full_tie_parts[0]) == meas_precise_len
+                ):
+                    beats = [
+                        BeatIR(
+                            duration=full_tie_parts[0],
+                            notes=[
+                                NoteIR(string=s, fret=f, tied=True, confidence=0.92)
+                                for s, f in prev_non_dead
+                            ],
+                            is_rest=False,
+                            start_tick_in_measure=0,
+                            confidence=0.92,
+                        )
+                    ]
+
             # 0. Single-chord full-measure phantom-beat removal:
-            #    When long cross-barline tie arcs cause the VLM to hallucinate phantom 2nd/3rd beats
-            #    or rests inside a measure that visually contains strictly ONE TAB chord and ZERO
-            #    right-side rests on the 5-line staff:
+            #    When long cross-barline tie arcs or arpeggio arrows cause the VLM to hallucinate
+            #    phantom extra beats/rests inside a measure that visually contains strictly ONE TAB
+            #    chord and ZERO right-side rests on the 5-line staff:
             #    (a) Stemless whole-note chord (0 notation stems) -> collapse to single full-bar beat.
             #    (b) Beat 0 already declared full measure duration (e.g. 'w' in 4/4, 'h.' in 3/4) ->
             #        drop phantom trailing beats.
-            vb_feat = item.visual_both_features
+            #    (c) Single stemmed hollow full-bar note (e.g. dotted half 'h.' in 3/4 or half 'h' in
+            #        2/4) confirmed by hollow notehead + matching dot + single stem -> collapse phantom
+            #        short rest / duplicated chord into the single full-bar note.
             if (
                 vb_feat is not None
                 and vb_feat.tab_beat_count == 1
                 and not vb_feat.has_right_notation_rest
-                and not beats[0].is_rest
-                and beats[0].notes
             ):
                 full_parts = decompose_precise_duration(meas_precise_len)
                 if len(full_parts) == 1 and duration_to_precise(full_parts[0]) == meas_precise_len:
-                    if vb_feat.notation_stem_count == 0 and (
-                        len(beats) > 1 or duration_to_precise(beats[0].duration) != meas_precise_len
+                    if not beats[0].is_rest and beats[0].notes:
+                        if vb_feat.notation_stem_count == 0 and (
+                            len(beats) > 1 or duration_to_precise(beats[0].duration) != meas_precise_len
+                        ):
+                            beats = [beats[0]]
+                            beats[0].duration = full_parts[0]
+                        elif len(beats) > 1 and duration_to_precise(beats[0].duration) == meas_precise_len:
+                            beats = [beats[0]]
+                    if (
+                        len(beats) > 1
+                        and full_parts[0].value == 2
+                        and vb_feat.notation_stem_count == 1
+                        and vb_feat.beat_hollow_noteheads == (True,)
+                        and vb_feat.beat_dots == (full_parts[0].dotted,)
                     ):
-                        beats = [beats[0]]
-                        beats[0].duration = full_parts[0]
-                    elif len(beats) > 1 and duration_to_precise(beats[0].duration) == meas_precise_len:
-                        beats = [beats[0]]
+                        nr_single = [b for b in beats if not b.is_rest and b.notes]
+                        has_long_rest = any(b.is_rest and b.duration.value <= 4 for b in beats)
+                        if nr_single and (len(nr_single) >= 2 or not has_long_rest):
+                            primary_b = max(nr_single, key=lambda b: len(b.notes))
+                            primary_b.duration = full_parts[0]
+                            beats = [primary_b]
 
             # 0a-2. Drop trailing phantom rests originating solely from all-null-fret tie-arc events
             #       when visual inspection confirms there is NO rest after the last TAB beat.
@@ -1914,8 +2012,6 @@ def assemble_observations_to_score(
                     for k_dup in range(1, len(beats)):
                         prev_ns = beats[k_dup - 1].notes
                         cur_ns = beats[k_dup].notes
-                        if len(prev_ns) < 2 or len(cur_ns) < 2:
-                            continue
                         if any(n.tied for n in cur_ns):
                             continue
                         prev_strs = {n.string for n in prev_ns}
@@ -1924,16 +2020,70 @@ def assemble_observations_to_score(
                             continue
                         prev_pairs = {(n.string, n.fret, n.effects.dead_note) for n in prev_ns}
                         cur_pairs = {(n.string, n.fret, n.effects.dead_note) for n in cur_ns}
-                        if len(prev_pairs & cur_pairs) < max(2, len(cur_pairs) - 1):
+                        if len(cur_ns) >= 2:
+                            if len(prev_pairs & cur_pairs) < max(2, len(cur_pairs) - 1):
+                                continue
+                        elif prev_pairs != cur_pairs:
                             continue
                         rem_beats = beats[:k_dup] + beats[k_dup + 1 :]
                         if sum(duration_to_precise(b.duration) for b in rem_beats) != meas_precise_len:
                             continue
-                        if len(vb_feat.beat_dots) == len(rem_beats) and all(
+                        dots_match = len(vb_feat.beat_dots) == len(rem_beats) and all(
                             (b.duration.dotted or b.duration.double_dotted) == d
                             for b, d in zip(rem_beats, vb_feat.beat_dots)
-                        ):
+                        )
+                        is_strict_overflow_tail = (
+                            k_dup == len(beats) - 1
+                            and beats[k_dup].start_tick_in_measure is not None
+                            and beats[k_dup].start_tick_in_measure >= meas_ticks_for_x
+                            and not any(
+                                b.duration.dotted or b.duration.double_dotted for b in rem_beats
+                            )
+                        )
+                        if dots_match or is_strict_overflow_tail:
                             dup_drop_cands.append(k_dup)
+                    if len(dup_drop_cands) > 1:
+                        # 1. Deduplicate candidates producing the exact same remaining sequence (keep latest)
+                        seen_rem: dict[tuple[Any, ...], int] = {}
+                        for k_c in dup_drop_cands:
+                            rb = beats[:k_c] + beats[k_c + 1 :]
+                            rsig = tuple(
+                                (
+                                    b.duration.value,
+                                    b.duration.dotted,
+                                    b.duration.double_dotted,
+                                    tuple((n.string, n.fret, n.effects.dead_note) for n in b.notes),
+                                )
+                                for b in rb
+                            )
+                            seen_rem[rsig] = k_c
+                        dup_drop_cands = sorted(seen_rem.values())
+                    if len(dup_drop_cands) > 1:
+                        # 2. Prefer candidates whose remaining beats align cleanly to quarter-beat boundaries
+                        q_unit = WHOLE_PRECISE_DURATION // 4
+
+                        def _beat_grid_hits(k_c: int) -> int:
+                            rb = beats[:k_c] + beats[k_c + 1 :]
+                            pos = 0
+                            hits = 0
+                            for b in rb:
+                                if pos % q_unit == 0:
+                                    hits += 1
+                                pos += duration_to_precise(b.duration)
+                            return hits
+
+                        best_hits = max(_beat_grid_hits(k_c) for k_c in dup_drop_cands)
+                        dup_drop_cands = [k_c for k_c in dup_drop_cands if _beat_grid_hits(k_c) == best_hits]
+                    if len(dup_drop_cands) > 1:
+                        # 3. Prefer candidates starting at or past the measure end (literal overflow)
+                        overflow_cands = [
+                            k
+                            for k in dup_drop_cands
+                            if beats[k].start_tick_in_measure is not None
+                            and beats[k].start_tick_in_measure >= meas_ticks_for_x
+                        ]
+                        if len(overflow_cands) == 1:
+                            dup_drop_cands = overflow_cands
                     if len(dup_drop_cands) == 1:
                         drop_i = dup_drop_cands[0]
                         beats = beats[:drop_i] + beats[drop_i + 1 :]
@@ -1952,6 +2102,109 @@ def assemble_observations_to_score(
                             rem_beats = beats[:last_nr]
                             if sum(duration_to_precise(b.duration) for b in rem_beats) == meas_precise_len:
                                 beats = rem_beats
+
+            # 0b-2. Overflowing impossible same-string same-fret duplicate slide removal:
+            #       A slide cannot connect a single note to the exact same (string, fret). When a
+            #       measure overflows meas_precise_len and contains two consecutive identical
+            #       single-note slide beats whose removal fits meas_precise_len EXACTLY, drop one.
+            if (
+                len(beats) >= 3
+                and sum(duration_to_precise(b.duration) for b in beats) > meas_precise_len
+            ):
+                slide_dup_cands: list[int] = []
+                for k_sd in range(1, len(beats)):
+                    pb = beats[k_sd - 1]
+                    cb = beats[k_sd]
+                    if (
+                        not pb.is_rest
+                        and not cb.is_rest
+                        and len(pb.notes) == 1
+                        and len(cb.notes) == 1
+                        and pb.notes[0].effects.slide
+                        and cb.notes[0].effects.slide
+                        and pb.notes[0].string == cb.notes[0].string
+                        and pb.notes[0].fret == cb.notes[0].fret
+                        and not cb.notes[0].tied
+                        and not pb.notes[0].effects.dead_note
+                        and not cb.notes[0].effects.dead_note
+                        and duration_to_precise(pb.duration) == duration_to_precise(cb.duration)
+                    ):
+                        rem_sd = beats[:k_sd] + beats[k_sd + 1 :]
+                        if sum(duration_to_precise(b.duration) for b in rem_sd) == meas_precise_len:
+                            slide_dup_cands.append(k_sd)
+                if len(slide_dup_cands) == 1:
+                    d_sd = slide_dup_cands[0]
+                    beats = beats[:d_sd] + beats[d_sd + 1 :]
+
+            # 0b-3. Visual dead-note ('X') verification & string-shift rescue in 'both' mode:
+            #       When TAB beat columns align 1:1 with non-rest beats and OpenCV confirms an
+            #       unmistakable 'X' glyph on string s:
+            #       (i) Restore missing dead note if VLM omitted 'X' or emitted null fret.
+            #       (ii) If string s holds a non-tied fretted note (e.g. VLM dropped 'X' and
+            #            shifted an adjacent string's fret onto s, or misread 'X' as a digit),
+            #            rescue the displaced fret onto the missing ink-bearing neighbor string
+            #            and mark string s as dead_note=True.
+            if (
+                vb_feat is not None
+                and vb_feat.beat_dead_note_strings
+                and any(vb_feat.beat_dead_note_strings)
+            ):
+                non_rest_bis_x = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                if (
+                    vb_feat.tab_beat_count == len(non_rest_bis_x)
+                    and len(vb_feat.beat_dead_note_strings) == len(non_rest_bis_x)
+                ):
+                    for nr_i, bi in enumerate(non_rest_bis_x):
+                        dead_strs = vb_feat.beat_dead_note_strings[nr_i]
+                        if not dead_strs:
+                            continue
+                        b_x = beats[bi]
+                        non_x_strs = (
+                            vb_feat.beat_non_x_strings[nr_i]
+                            if nr_i < len(vb_feat.beat_non_x_strings)
+                            else ()
+                        )
+                        changed_x = False
+                        for s_idx in dead_strs:
+                            if not (1 <= s_idx <= num_strings):
+                                continue
+                            existing_x = next((n for n in b_x.notes if n.string == s_idx), None)
+                            if existing_x is None:
+                                b_x.notes.append(
+                                    NoteIR(
+                                        string=s_idx,
+                                        fret=0,
+                                        effects=NoteEffectIR(dead_note=True),
+                                        confidence=0.92,
+                                    )
+                                )
+                                changed_x = True
+                            elif not existing_x.tied and not existing_x.effects.dead_note:
+                                if existing_x.fret > 0 and non_x_strs:
+                                    cur_strs_x = {n.string for n in b_x.notes}
+                                    for adj_s in (s_idx + 1, s_idx - 1):
+                                        if (
+                                            1 <= adj_s <= num_strings
+                                            and adj_s not in cur_strs_x
+                                            and adj_s in non_x_strs
+                                        ):
+                                            b_x.notes.append(
+                                                NoteIR(
+                                                    string=adj_s,
+                                                    fret=existing_x.fret,
+                                                    effects=existing_x.effects.model_copy(),
+                                                    confidence=0.90,
+                                                )
+                                            )
+                                            break
+                                existing_x.fret = 0
+                                existing_x.effects.dead_note = True
+                                existing_x.effects.slide = False
+                                existing_x.effects.hammer = False
+                                existing_x.effects.bend = None
+                                changed_x = True
+                        if changed_x:
+                            b_x.notes.sort(key=lambda n: n.string)
 
             # 0c. Visual verification of VLM-emitted fade_in:
             #     In 'both' mode, VLMs occasionally hallucinate 'fade' on arpeggiated/tied chords
@@ -1995,6 +2248,31 @@ def assemble_observations_to_score(
                             b_str.stroke = StrokeIR(direction=vis_dir, value=16)  # type: ignore[arg-type]
                         elif b_str.stroke is not None:
                             b_str.stroke = None
+
+            # 0e. Visual Pinch Harmonic ('PH -----|') span alignment:
+            #     In 'both' mode, Guitar Pro prints 'PH -----|' above the TAB staff with optional
+            #     small '<N>' node frets next to each fretted note (e.g. '2 <9>' -> offset +7 ->
+            #     TuxGuitar NATURAL_FREQUENCIES index 3). Apply P.H across the detected span when
+            #     TAB beat columns align 1:1 with non-rest beats.
+            if vb_feat is not None and vb_feat.pinch_harmonic_spans:
+                non_rest_bis_ph = [bi for bi, b in enumerate(beats) if not b.is_rest and b.notes]
+                if vb_feat.tab_beat_count == len(non_rest_bis_ph) and non_rest_bis_ph:
+                    _tg_harm_offset_to_data = {12: 0, 9: 1, 5: 2, 7: 3, 4: 4, 3: 5}
+                    for ps, pe in vb_feat.pinch_harmonic_spans:
+                        for nr_i in range(max(0, ps), min(len(non_rest_bis_ph), pe + 1)):
+                            b_ph = beats[non_rest_bis_ph[nr_i]]
+                            node_f = (
+                                vb_feat.beat_harmonic_node_frets[nr_i]
+                                if nr_i < len(vb_feat.beat_harmonic_node_frets)
+                                else None
+                            )
+                            for n_ph in b_ph.notes:
+                                if n_ph.effects.dead_note or n_ph.tied:
+                                    continue
+                                h_data = 0
+                                if node_f is not None and node_f > n_ph.fret:
+                                    h_data = _tg_harm_offset_to_data.get(node_f - n_ph.fret, 0)
+                                n_ph.effects.harmonic = HarmonicIR(type="P.H", data=h_data)
 
             # 1a. Cross-barline parenthesized / tied chord continuation on beat 0
             b0 = beats[0]
@@ -2178,8 +2456,19 @@ def assemble_observations_to_score(
                             beats[bi].duration = cd
                         cur_p_both = meas_precise_len
 
-            # 2b. Start-tick delta duration repair (only when declared durations still don't fit cur_ts)
-            if cur_p_both != meas_precise_len and all(b.start_tick_in_measure is not None for b in beats):
+            # 2b. Start-tick delta duration repair (only when declared durations still don't fit cur_ts,
+            #     and never stretch a trailing note across a visually confirmed trailing rest)
+            has_confirmed_trailing_rest = (
+                cur_p_both < meas_precise_len
+                and vb_feat is not None
+                and vb_feat.has_trailing_notation_rest
+                and not beats[-1].is_rest
+            )
+            if (
+                not has_confirmed_trailing_rest
+                and cur_p_both != meas_precise_len
+                and all(b.start_tick_in_measure is not None for b in beats)
+            ):
                 starts = [int(b.start_tick_in_measure) for b in beats if b.start_tick_in_measure is not None]
                 if (
                     len(starts) == len(beats)

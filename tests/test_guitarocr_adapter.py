@@ -3013,4 +3013,491 @@ def test_both_mode_hollow_notehead_null_rest_multivoice_dup_and_stroke_alignment
     ]
 
 
+def test_empty_tab_stacked_parens_and_tied_whole_note_rest_recovery() -> None:
+    """Verify stacked 5-string parenthesized chords near the left barline are not marked empty TAB,
+    and misclassified rest bars with incoming tie arcs recover the tied whole-note chord."""
+    import cv2
+    import numpy as np
+    from video_to_tg.ocr.multi_rest import (
+        BothModeVisualFeatures,
+        detect_is_empty_tab_in_both_crop,
+    )
+
+    # 1. Synthetic 6-string TAB crop with a stacked 5-string parenthesized chord inside x < 25%
+    img = np.full((120, 260, 3), 255, dtype=np.uint8)
+    tab_ys = [20.0, 35.0, 50.0, 65.0, 80.0, 95.0]
+    for y in tab_ys:
+        cv2.line(img, (0, int(y)), (259, int(y)), (180, 180, 180), 1)
+    cv2.line(img, (12, 20), (12, 95), (20, 20, 20), 2)
+    cv2.line(img, (245, 20), (245, 95), (20, 20, 20), 2)
+
+    # Truly empty TAB -> True
+    assert detect_is_empty_tab_in_both_crop(img, tab_ys, 15.0) is True
+
+    # Draw a stacked 5-string parenthesized chord '(5)' inside x in [32, 54] (< 25% of width 260)
+    img_chord = img.copy()
+    for y in tab_ys[:5]:
+        yi = int(y)
+        # Left & right vertical-ish parens spanning strings 1..5 (~75% vertical coverage)
+        cv2.line(img_chord, (34, yi - 6), (34, yi + 6), (25, 25, 25), 2)
+        cv2.putText(img_chord, "5", (38, yi + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (25, 25, 25), 1)
+        cv2.line(img_chord, (50, yi - 6), (50, yi + 6), (25, 25, 25), 2)
+    assert detect_is_empty_tab_in_both_crop(img_chord, tab_ys, 15.0) is False
+
+    # 2. Adapter recovery: Bar 1 whole chord -> Bar 2 misclassified rest with incoming tie arcs -> recovered!
+    #    Bar 3 genuinely empty rest (is_empty_tab=True) -> stays rest!
+    chord_5 = [
+        {"string": 1, "fret": 4},
+        {"string": 2, "fret": 5},
+        {"string": 3, "fret": 6},
+        {"string": 4, "fret": 6},
+        {"string": 5, "fret": 4},
+    ]
+    obs_chord = {
+        "state": {"time": {"status": "observed", "value": "4/4"}},
+        "voices": [{"voice": 0, "events": [{"start": 0, "duration": "w", "status": "normal", "notes": chord_5}]}],
+        "relations": [],
+    }
+    obs_rest = {
+        "state": {},
+        "voices": [{"voice": 0, "events": [{"start": 0, "duration": "w", "status": "rest", "notes": []}]}],
+        "relations": [],
+    }
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(observation=obs_chord, mode="both"),
+            MeasureOcrInput(
+                observation=obs_rest,
+                mode="both",
+                is_empty_tab=False,
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,),
+                    tab_beat_count=1,
+                    notation_stem_count=0,
+                    has_right_notation_rest=False,
+                    beat_dot_counts=(0,),
+                    has_trailing_notation_rest=False,
+                    beat_hollow_noteheads=(True,),
+                    beat_stroke_directions=("",),
+                    has_left_notation_tie_arcs=True,
+                ),
+            ),
+            MeasureOcrInput(observation=obs_rest, mode="both", is_empty_tab=True),
+        ],
+        metadata=SongMetadata(title="Tied Whole-Note Recovery Test"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+    m2_b0 = score.tracks[0].measures[1].beats[0]
+    assert not m2_b0.is_rest
+    assert m2_b0.duration.value == 1
+    assert [(n.string, n.fret, n.tied) for n in m2_b0.notes] == [
+        (1, 4, True),
+        (2, 5, True),
+        (3, 6, True),
+        (4, 6, True),
+        (5, 4, True),
+    ]
+    assert score.tracks[0].measures[2].beats[0].is_rest is True
+
+
+def test_both_mode_pinch_harmonic_span_and_node_fret_mapping(tmp_path: Path) -> None:
+    """Verify 'PH -----|' span alignment and '<N>' harmonic-node offset -> TuxGuitar P.H data mapping."""
+    from video_to_tg.ocr.multi_rest import BothModeVisualFeatures
+    from video_to_tg.ocr.observation_adapter import (
+        TrackAssemblyConfig,
+        assemble_multitrack_observations_to_score,
+    )
+    from video_to_tg.tg_io import read_tg, write_tg
+
+    # 5/4 measure on Capo 4 track: beats 5 ('2 <9>', offset +7) and 6 ('3 <10>', offset +7) under PH -----|
+    obs_ph = {
+        "state": {"time": {"status": "observed", "value": "5/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                    {"start": 480, "duration": "e", "status": "normal", "notes": [{"string": 4, "fret": 3}]},
+                    {"start": 960, "duration": "e", "status": "normal", "notes": [{"string": 4, "fret": 2}]},
+                    {"start": 1440, "duration": "e", "status": "normal", "notes": [{"string": 4, "fret": 3}]},
+                    {"start": 1920, "duration": "q", "status": "normal", "notes": [{"string": 4, "fret": 0}]},
+                    {"start": 2880, "duration": "q", "status": "normal", "notes": [{"string": 3, "fret": 2}]},
+                    {
+                        "start": 3840,
+                        "duration": "q",
+                        "status": "normal",
+                        "notes": [{"string": 4, "fret": 3}],
+                        "notation_notes": [{"staff_position": 3, "effects": ["harm:natural"]}],
+                    },
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    score = assemble_multitrack_observations_to_score(
+        tracks_items=[
+            [
+                MeasureOcrInput(
+                    observation=obs_ph,
+                    mode="both",
+                    visual_both_features=BothModeVisualFeatures(
+                        beat_dots=(False,) * 7,
+                        tab_beat_count=7,
+                        notation_stem_count=7,
+                        has_right_notation_rest=False,
+                        beat_dot_counts=(0,) * 7,
+                        pinch_harmonic_spans=((5, 6),),
+                        beat_harmonic_node_frets=(None, None, None, None, None, 9, 10),
+                    ),
+                )
+            ]
+        ],
+        metadata=SongMetadata(title="Pinch Harmonic Test"),
+        track_configs=[
+            TrackAssemblyConfig(
+                name="Guitar 2",
+                tuning_midi=parse_tuning("standard"),
+                capo=4,
+            )
+        ],
+    )
+    assert validate_score_for_tuxguitar(score) == []
+    beats = score.tracks[0].measures[0].beats
+    # Beats 0..4 have no harmonic
+    assert all(b.notes[0].effects.harmonic is None for b in beats[:5])
+    # Beats 5 and 6 shifted by Capo +4 (2->6, 3->7) and tagged P.H data=3 (+7 fret offset -> +19 semitones)
+    assert beats[5].notes[0].fret == 6
+    assert beats[5].notes[0].effects.harmonic is not None
+    assert beats[5].notes[0].effects.harmonic.type == "P.H"
+    assert beats[5].notes[0].effects.harmonic.data == 3
+    assert beats[6].notes[0].fret == 7
+    assert beats[6].notes[0].effects.harmonic is not None
+    assert beats[6].notes[0].effects.harmonic.type == "P.H"
+    assert beats[6].notes[0].effects.harmonic.data == 3
+
+    tg_path = tmp_path / "ph_test.tg"
+    write_tg(score, tg_path)
+    rt = read_tg(tg_path)
+    assert validate_score_for_tuxguitar(rt) == []
+    assert rt.tracks[0].measures[0].beats[5].notes[0].effects.harmonic.type == "P.H"
+    assert rt.tracks[0].measures[0].beats[5].notes[0].effects.harmonic.data == 3
+    assert rt.tracks[0].measures[0].beats[6].notes[0].effects.harmonic.type == "P.H"
+    assert rt.tracks[0].measures[0].beats[6].notes[0].effects.harmonic.data == 3
+
+
+def test_empty_tab_single_digit_on_string_and_duplicate_slide_overflow() -> None:
+    """Verify single un-parenthesized fret digits on a TAB string are not falsely marked empty,
+    and overflowing identical same-fret duplicate slide beats are collapsed cleanly."""
+    import cv2
+    import numpy as np
+    from video_to_tg.ocr.multi_rest import detect_is_empty_tab_in_both_crop
+
+    # 1. Single un-parenthesized digit '2' centered on string 3 with white halo breaking the string line
+    img = np.full((120, 140, 3), 255, dtype=np.uint8)
+    tab_ys = [20.0, 35.0, 50.0, 65.0, 80.0, 95.0]
+    for y in tab_ys:
+        cv2.line(img, (0, int(y)), (139, int(y)), (180, 180, 180), 1)
+    cv2.line(img, (10, 20), (10, 95), (20, 20, 20), 2)
+    cv2.line(img, (128, 20), (128, 95), (20, 20, 20), 2)
+    assert detect_is_empty_tab_in_both_crop(img, tab_ys, 15.0) is True
+
+    img_single = img.copy()
+    cv2.rectangle(img_single, (54, 42), (68, 58), (255, 255, 255), -1)
+    cv2.putText(img_single, "2", (57, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (25, 25, 25), 1)
+    assert detect_is_empty_tab_in_both_crop(img_single, tab_ys, 15.0) is False
+
+    # 2. 3/4 overflowing impossible same-fret duplicate slide (e + q + e + e(sl) + e(sl) + e = 3.5 > 3)
+    obs_dup_slide = {
+        "state": {"time": {"status": "observed", "value": "3/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 2, "effects": ["sl"]}]},
+                    {"start": 480, "duration": "q", "status": "normal", "notes": [{"string": 3, "fret": 3}]},
+                    {"start": 960, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 3}]},
+                    {"start": 1440, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 3, "effects": ["sl"]}]},
+                    {"start": 1920, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 3, "effects": ["sl"]}]},
+                    {"start": 2400, "duration": "e", "status": "normal", "notes": [{"string": 3, "fret": 5}]},
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    score = assemble_observations_to_score(
+        items=[MeasureOcrInput(observation=obs_dup_slide, mode="both")],
+        metadata=SongMetadata(title="Duplicate Slide Overflow Test"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+    beats = score.tracks[0].measures[0].beats
+    assert [(b.duration.value, b.notes[0].fret, b.notes[0].effects.slide) for b in beats] == [
+        (8, 2, True),
+        (4, 3, False),
+        (8, 3, False),
+        (8, 3, True),
+        (8, 5, False),
+    ]
+
+
+def test_both_mode_single_hollow_dotted_half_full_measure_collapse() -> None:
+    """Verify a 3/4 single dotted-half chord with phantom leading 16th rest and duplicate beat
+    collapses to a single full-bar dotted-half chord with its visually aligned downstroke."""
+    from video_to_tg.ocr.multi_rest import BothModeVisualFeatures
+
+    obs_34_phantom = {
+        "state": {"time": {"status": "observed", "value": "3/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "s", "status": "rest", "notes": []},
+                    {
+                        "start": 240,
+                        "duration": "q.",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": 9},
+                            {"string": 2, "fret": 10},
+                            {"string": 3, "fret": 11},
+                            {"string": 4, "fret": 11},
+                        ],
+                    },
+                    {
+                        "start": 960,
+                        "duration": "q.",
+                        "status": "normal",
+                        "notes": [
+                            {"string": 1, "fret": None},
+                            {"string": 2, "fret": 10},
+                            {"string": 3, "fret": 11},
+                            {"string": 4, "fret": 11},
+                        ],
+                    },
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs_34_phantom,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(True,),
+                    tab_beat_count=1,
+                    notation_stem_count=1,
+                    has_right_notation_rest=False,
+                    beat_dot_counts=(1,),
+                    has_trailing_notation_rest=False,
+                    beat_hollow_noteheads=(True,),
+                    beat_stroke_directions=("down",),
+                ),
+            )
+        ],
+        metadata=SongMetadata(title="3/4 Single Hollow Dotted Half Collapse"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+    beats = score.tracks[0].measures[0].beats
+    assert len(beats) == 1
+    assert not beats[0].is_rest
+    assert beats[0].duration.value == 2 and beats[0].duration.dotted is True
+    assert beats[0].stroke is not None and beats[0].stroke.direction == "down"
+    assert [(n.string, n.fret) for n in beats[0].notes] == [(1, 9), (2, 10), (3, 11), (4, 11)]
+
+
+def test_both_mode_dead_note_brushing_chord_recovery(tmp_path: Path) -> None:
+    """Verify 'both'-mode dead-note ('X') brushing chords are recovered when VLM emits
+    status='normal' events with string=None notes and OpenCV confirms 'X' glyphs per column."""
+    from video_to_tg.ocr.multi_rest import BothModeVisualFeatures
+
+    obs_brushing = {
+        "state": {"time": {"status": "observed", "value": "2/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "q", "status": "rest", "notes": []},
+                    {
+                        "start": 960,
+                        "duration": "e",
+                        "status": "normal",
+                        "notes": [{"string": None, "fret": None} for _ in range(5)],
+                    },
+                    {
+                        "start": 1440,
+                        "duration": "s",
+                        "status": "normal",
+                        "notes": [{"string": None, "fret": None} for _ in range(5)],
+                    },
+                    {
+                        "start": 1680,
+                        "duration": "s",
+                        "status": "normal",
+                        "notes": [{"string": None, "fret": None} for _ in range(5)],
+                    },
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs_brushing,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False, False, False),
+                    tab_beat_count=3,
+                    notation_stem_count=3,
+                    has_right_notation_rest=False,
+                    beat_dead_note_strings=(
+                        (1, 2, 3, 4, 5, 6),
+                        (1, 2, 3, 4, 5, 6),
+                        (1, 2, 3, 4, 5, 6),
+                    ),
+                ),
+            )
+        ],
+        metadata=SongMetadata(title="Both Mode Brushing Recovery"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+    beats = score.tracks[0].measures[0].beats
+    assert len(beats) == 4
+    assert beats[0].is_rest and beats[0].duration.value == 4
+    for bi, exp_val in ((1, 8), (2, 16), (3, 16)):
+        assert not beats[bi].is_rest
+        assert beats[bi].duration.value == exp_val
+        assert [(n.string, n.fret, n.effects.dead_note) for n in beats[bi].notes] == [
+            (s, 0, True) for s in range(1, 7)
+        ]
+
+    tg_path = tmp_path / "brushing.tg"
+    write_tg(score, tg_path)
+    rt = read_tg(tg_path)
+    assert validate_score_for_tuxguitar(rt) == []
+    rt_beats = rt.tracks[0].measures[0].beats
+    assert len(rt_beats) == 4
+    assert all(n.effects.dead_note for bi in (1, 2, 3) for n in rt_beats[bi].notes)
+
+
+def test_both_mode_overflow_strum_dead_note_rescue_and_trailing_rest_protection() -> None:
+    """Verify:
+    1. Overflowing 9-beat 3/4 strumming pattern (e,s,s,e,e,s,s,e + duplicate e at start=2880)
+       drops the overflow beat, restores missing dead-note 'X', and rescues displaced frets
+       (S4:12 -> S4:X + S5:12).
+    2. A 3/4 half-note bar with a visually confirmed trailing rest preserves /2 + R/4 instead
+       of stretching to /2. via start-tick delta repair.
+    """
+    from video_to_tg.ocr.multi_rest import BothModeVisualFeatures
+
+    def _chord(s4_fret: object, include_s5: bool = True) -> list[dict[str, object]]:
+        ns: list[dict[str, object]] = [{"string": 2, "fret": 15}, {"string": 3, "fret": 14}]
+        if s4_fret is not None:
+            ns.append({"string": 4, "fret": s4_fret})
+        if include_s5:
+            ns.append({"string": 5, "fret": 12})
+        return ns
+
+    obs_strum_overflow = {
+        "state": {"time": {"status": "observed", "value": "3/4"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {"start": 0, "duration": "e", "status": "normal", "notes": _chord("x")},
+                    {"start": 480, "duration": "s", "status": "normal", "notes": _chord("x")},
+                    {"start": 720, "duration": "s", "status": "normal", "notes": _chord(None)},
+                    {"start": 960, "duration": "e", "status": "normal", "notes": _chord("x")},
+                    {"start": 1440, "duration": "e", "status": "normal", "notes": _chord("x")},
+                    {"start": 1920, "duration": "s", "status": "normal", "notes": _chord(12, include_s5=False)},
+                    {"start": 2160, "duration": "s", "status": "normal", "notes": _chord("x")},
+                    {"start": 2400, "duration": "e", "status": "normal", "notes": _chord("x")},
+                    {"start": 2880, "duration": "e", "status": "normal", "notes": _chord("x")},
+                ],
+            }
+        ],
+        "relations": [],
+    }
+    obs_trailing_rest = {
+        "state": {"time": {"status": "absent"}},
+        "voices": [
+            {
+                "voice": 0,
+                "events": [
+                    {
+                        "start": 0,
+                        "duration": "h",
+                        "status": "normal",
+                        "notes": [{"string": 2, "fret": 13, "effects": ["sod"]}],
+                    }
+                ],
+            }
+        ],
+        "relations": [],
+    }
+
+    score = assemble_observations_to_score(
+        items=[
+            MeasureOcrInput(
+                observation=obs_strum_overflow,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,) * 8,
+                    tab_beat_count=8,
+                    notation_stem_count=8,
+                    has_right_notation_rest=False,
+                    beat_dot_counts=(0,) * 8,
+                    beat_dead_note_strings=((4,),) * 8,
+                    beat_non_x_strings=((2, 3, 5),) * 8,
+                ),
+            ),
+            MeasureOcrInput(
+                observation=obs_trailing_rest,
+                mode="both",
+                visual_both_features=BothModeVisualFeatures(
+                    beat_dots=(False,),
+                    tab_beat_count=1,
+                    notation_stem_count=1,
+                    has_right_notation_rest=True,
+                    beat_dot_counts=(0,),
+                    has_trailing_notation_rest=True,
+                    beat_hollow_noteheads=(True,),
+                ),
+            ),
+        ],
+        metadata=SongMetadata(title="Overflow Strum + Dead Note Rescue + Trailing Rest"),
+        tuning_midi=parse_tuning("standard"),
+    )
+    assert validate_score_for_tuxguitar(score) == []
+
+    # Bar 1: exact 8-beat strum pattern e,s,s,e,e,s,s,e and all 8 beats have [S2:15, S3:14, S4:X, S5:12]
+    b1 = score.tracks[0].measures[0].beats
+    assert [b.duration.value for b in b1] == [8, 16, 16, 8, 8, 16, 16, 8]
+    assert all(not b.duration.dotted for b in b1)
+    for b in b1:
+        assert [(n.string, n.fret, n.effects.dead_note) for n in b.notes] == [
+            (2, 15, False),
+            (3, 14, False),
+            (4, 0, True),
+            (5, 12, False),
+        ]
+
+    # Bar 2: half note + trailing quarter rest (NOT stretched to dotted half)
+    b2 = score.tracks[0].measures[1].beats
+    assert len(b2) == 2
+    assert not b2[0].is_rest and b2[0].duration.value == 2 and not b2[0].duration.dotted
+    assert b2[1].is_rest and b2[1].duration.value == 4
+
+
+
+
+
+
+
+
 

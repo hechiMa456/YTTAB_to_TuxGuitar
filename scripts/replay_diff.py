@@ -25,7 +25,11 @@ from video_to_tg.debug.review_html import generate_review_html
 from video_to_tg.ir.schema import SongMetadata
 from video_to_tg.ir.tuning import parse_tuning
 from video_to_tg.ocr.bend_detector import detect_visual_bends_in_crop
-from video_to_tg.ocr.multi_rest import BothModeVisualFeatures, detect_both_mode_visual_features
+from video_to_tg.ocr.multi_rest import (
+    BothModeVisualFeatures,
+    detect_both_mode_visual_features,
+    detect_is_empty_tab_in_both_crop_auto,
+)
 from video_to_tg.ocr.observation_adapter import (
     MeasureOcrInput,
     TrackAssemblyConfig,
@@ -74,7 +78,9 @@ def _fmt_measure(m_dict: dict) -> str:
                 if ef.get("tremolo_picking"):
                     tag += f"(TR{ef['tremolo_picking']})"
                 if ef.get("harmonic"):
-                    tag += "(NH)"
+                    ht = ef["harmonic"].get("type", "N.H")
+                    hd = ef["harmonic"].get("data", 0)
+                    tag += "(NH)" if ht == "N.H" and hd == 0 else f"({ht}:{hd})"
                 if ef.get("let_ring"):
                     tag += "(LR)"
                 if ef.get("palm_mute"):
@@ -109,6 +115,7 @@ def _replay_multitrack(
     colors = [(255, 0, 0), (0, 128, 255), (0, 180, 80), (200, 100, 255)]
 
     feats_cache: dict[str, BothModeVisualFeatures | None] = {}
+    empty_cache: dict[str, bool] = {}
     for ti, tr in enumerate(tracks_raw):
         t_mode = tr.get("mode", "both")
         t_items: list[MeasureOcrInput] = []
@@ -117,6 +124,15 @@ def _replay_multitrack(
             rel = entry.get("crop_relpath")
             t_rels.append(rel)
             is_emp = bool(entry.get("is_empty_tab", False))
+            if t_mode == "both" and is_emp and int(entry.get("multi_rest_count", 1)) == 1 and rel:
+                if rel not in empty_cache:
+                    img_bgr_e = cv2.imread(str(out_dir / "debug" / rel))
+                    empty_cache[rel] = (
+                        detect_is_empty_tab_in_both_crop_auto(cv2.cvtColor(img_bgr_e, cv2.COLOR_BGR2RGB))
+                        if img_bgr_e is not None
+                        else True
+                    )
+                is_emp = empty_cache[rel]
             vis_feats: BothModeVisualFeatures | None = None
             if t_mode == "both" and not is_emp and rel:
                 if rel not in feats_cache:
